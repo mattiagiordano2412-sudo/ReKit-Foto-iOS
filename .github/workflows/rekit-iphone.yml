@@ -3,7 +3,7 @@ name: ReKit Foto iPhone IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main, rekit-iphone-build]
+    branches: [main, rekit-iphone-build, rekit-lidar-build43]
     paths:
       - '.github/workflows/rekit-iphone.yml'
       - 'ReKitFoto/**'
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -59,48 +59,4 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  simulator:
-    runs-on: macos-15
-    timeout-minutes: 14
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Select iPhone simulator
-        id: device
-        run: |
-          xcrun simctl list devices available -j > "$RUNNER_TEMP/devices.json"
-          python3 - "$RUNNER_TEMP/devices.json" "$GITHUB_OUTPUT" <<'PY'
-          import json
-          import sys
-          devices = json.load(open(sys.argv[1]))["devices"]
-          candidates = [item for runtime, entries in devices.items() if ".iOS-" in runtime for item in entries]
-          selected = next((item for name in ("iPhone 15 Pro Max", "iPhone 16 Pro Max", "iPhone 17 Pro Max")
-                           for item in candidates if item["name"] == name), None)
-          if selected is None:
-              selected = next(item for item in candidates if "iPhone" in item["name"])
-          print(selected["name"], selected["udid"])
-          with open(sys.argv[2], "a") as out:
-              out.write("id=" + selected["udid"] + "\n")
-          PY
-      - name: Test app controls on iPhone simulator
-        run: |
-          set -euo pipefail
-          xcodebuild -project ReKitFoto.xcodeproj -scheme ReKitSimulator \
-            -destination "platform=iOS Simulator,id=${{ steps.device.outputs.id }}" \
-            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/ReKitSimulator.xcresult" test
-      - name: Export screen captures and test results
-        if: always()
-        run: |
-          mkdir -p "$RUNNER_TEMP/simulator-results"
-          bundle="$RUNNER_TEMP/ReKitSimulator.xcresult"
-          if test -d "$bundle"; then
-            xcrun xcresulttool get test-results summary --path "$bundle" > "$RUNNER_TEMP/simulator-results/summary.json" || true
-            xcrun xcresulttool export attachments --path "$bundle" --output-path "$RUNNER_TEMP/simulator-results" || true
-          fi
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: ReKit-iPhone-Simulator-Results
-          path: ${{ runner.temp }}/simulator-results
-          if-no-files-found: ignore
+

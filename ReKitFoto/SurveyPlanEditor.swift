@@ -7,7 +7,14 @@ import UniformTypeIdentifiers
 struct SurveyPlanEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var record: SurveyRecord
+    private enum DragMode: String, CaseIterable {
+        case dimensions = "Quote", walls = "Pareti", openings = "Aperture", furniture = "Arredi", rooms = "Locali"
+    }
+
     @State private var history: [SurveyRecord] = []
+    @State private var redoHistory: [SurveyRecord] = []
+    @State private var dragMode: DragMode = .dimensions
+    @State private var objectEditor: SurveyFurniture?
     @State private var selected = 0
     @State private var measure = ""
     @State private var endRotation = ""
@@ -23,8 +30,14 @@ struct SurveyPlanEditor: View {
     @State private var thickness = "0,15"
     @State private var showMove = false
     @State private var roomIndex = 0
-    @State private var dragRoom = false
     @State private var directMeasure = false
+    @State private var inlineMeasure = false
+    @FocusState private var measureFocused: Bool
+    @State private var showTools = false
+    @State private var pendingOpening: SurveyOpening?
+    @State private var pendingObject: SurveyFurniture?
+    @State private var showElevation = false
+    @State private var viewportReset = 0
     @State private var height = ""
     @State private var wallThickness = ""
     @StateObject private var disto = DistoConnection()
@@ -41,66 +54,109 @@ struct SurveyPlanEditor: View {
         record.walls.indices.contains(selected) ? record.walls[selected] : nil
     }
 
+    private var visibleObjects: [SurveyFurniture] {
+        let hidden = record.excludedFurniture ?? []
+        return (record.furniture ?? []).filter { !hidden.contains($0.id) }
+    }
+
     var body: some View {
         NavigationStack {
-            Form {
-                SurveyCanvas(walls: record.walls, openings: record.openings, reference: dragRoom ? nil : selected,
+            VStack(spacing: 0) {
+                Picker("Modifica in pianta", selection: $dragMode) {
+                    ForEach(DragMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented).accessibilityIdentifier("surveyDragMode")
+                .padding(.horizontal, 10)
+                if inlineMeasure, dragMode == .dimensions, let wall = selectedWall {
+                    HStack {
+                        Text("Parete \(selected + 1)").font(.subheadline.weight(.semibold))
+                        TextField(wall.length.formatted(.number.precision(.fractionLength(2))), text: $measure)
+                            .keyboardType(.decimalPad).textFieldStyle(.roundedBorder)
+                            .focused($measureFocused).accessibilityLabel("Lunghezza parete in metri")
+                            .onSubmit(saveInlineMeasure)
+                        Text("m").foregroundStyle(.secondary)
+                        Button("Applica", action: saveInlineMeasure).disabled(measure.isEmpty)
+                        Button { inlineMeasure = false; measureFocused = false } label: {
+                            Image(systemName: "xmark.circle.fill").accessibilityLabel("Chiudi modifica quota")
+                        }
+                    }.padding(.horizontal, 10).padding(.vertical, 5)
+                }
+                SurveyCanvas(walls: record.walls, openings: record.openings, furniture: visibleObjects,
+                             reference: dragMode == .dimensions ? selected : nil,
                              wallPicked: { index in
                                  selected = index
                                  measure = ""
-                                 directMeasure = true
-                             }, openingSymbols: symbols, draggingWalls: dragRoom ? activeRange : nil,
-                             onDrag: dragRoom ? placeRoom : nil).frame(height: 260)
-                if !dragRoom, selectedWall != nil {
-                    Button("Modifica parete selezionata") { directMeasure = true }.accessibilityIdentifier("selectedWallOptions")
-                }
-                if let rooms = record.rooms, !rooms.isEmpty {
-                    Toggle("Trascina il locale sulla pianta", isOn: $dragRoom)
-                    if dragRoom {
-                        Picker("Locale da spostare", selection: $roomIndex) {
-                            ForEach(rooms.indices, id: \.self) { Text(rooms[$0].name).tag($0) }
-                        }
-                        Text("Avvicina il locale a una parete parallela per agganciarlo.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                    }
-                }
-                if !record.walls.isEmpty {
-                    Section("Quote DISTO") {
-                        Picker("Parete", selection: $selected) {
-                            ForEach(record.walls.indices, id: \.self) { index in
-                                Text("Parete \(index + 1) · \(record.walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
+                                 error = ""
+                                 inlineMeasure = true
+                                 measureFocused = true
+                             }, openingSymbols: symbols, draggingWalls: dragMode == .rooms ? activeRange : nil,
+                             onDrag: dragMode == .rooms ? placeRoom : nil,
+                             onElementDrag: dragMode == .dimensions || dragMode == .rooms ? nil : dragElement,
+                             interactiveViewport: true, viewportReset: viewportReset)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
+                if selectedWall != nil {
+                    HStack {
+                        Button {
+                            measure = ""
+                            error = ""
+                            inlineMeasure = false
+                            directMeasure = true
+                        } label: {
+                            Label("Parete \(selected + 1)", systemImage: "ruler")
+                        }.accessibilityIdentifier("selectedWallOptions").buttonStyle(.bordered)
+                        Button {
+                            showElevation = true
+                        } label: {
+                            Label("Prospetto", systemImage: "rectangle.portrait")
+                        }.buttonStyle(.bordered)
+                        Spacer(minLength: 0)
+                        Button { viewportReset += 1 } label: {
+                            Image(systemName: "viewfinder").accessibilityLabel("Inquadra pianta")
+                        }.buttonStyle(.bordered)
+                        Menu {
+                            Button(action: startOpening) {
+                                Label("Porta, finestra o portafinestra", systemImage: "door.left.hand.open")
                             }
-                        }
-                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
-                        DistoControls(connection: disto) { measure = String($0) }
-                        Button("Applica alla parete", action: applyLength).accessibilityIdentifier("surveyApplyWallLength").disabled(measure.isEmpty)
-                    }
-                    Section("Spostamento parete") {
-                        TextField("Spostamento perpendicolare (m)", text: $wallOffset).keyboardType(.numbersAndPunctuation)
-                            .accessibilityIdentifier("surveyWallOffset")
-                        Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
-                    }
-                    Section("Angoli e spigoli") {
-                        TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
-                        Button("Applica angolo", action: applyAngle).disabled(endRotation.isEmpty)
-                        TextField("Sposta lo spigolo finale su X (m)", text: $cornerX).keyboardType(.numbersAndPunctuation)
-                        TextField("Sposta lo spigolo finale su Y (m)", text: $cornerZ).keyboardType(.numbersAndPunctuation)
-                        Button("Sposta spigolo", action: moveCorner).disabled(cornerX.isEmpty && cornerZ.isEmpty)
-                    }
-                    Section("Porte e finestre") {
-                        Button("Aggiungi apertura sulla parete \(selected + 1)") {
-                            startOpening()
-                        }
-                        ForEach(typed) { item in
-                            Button { opening = item } label: {
-                                LabeledContent("Sposta o modifica " + item.kind.rawValue.lowercased(), value: "Parete \(item.wallIndex + 1) · \(item.width.formatted(.number.precision(.fractionLength(2)))) m")
+                            Button { startObject() } label: {
+                                Label("Arredo o altro oggetto", systemImage: "shippingbox")
                             }
-                        }.onDelete(perform: deleteOpenings)
-                    }
-                    roomsSection
+                            ForEach(SurveyFixture.allCases) { fixture in
+                                Button(fixture.rawValue) { startObject(fixture) }
+                            }
+                            Button { showTools = true } label: {
+                                Label("Strumenti del rilievo", systemImage: "slider.horizontal.3")
+                            }
+                        } label: {
+                            Image(systemName: "plus").accessibilityLabel("Aggiungi alla pianta")
+                        }.buttonStyle(.bordered)
+                    }.padding(10)
                 }
-                if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
+            .sheet(isPresented: $showTools, onDismiss: {
+                opening = pendingOpening
+                objectEditor = pendingObject
+                pendingOpening = nil
+                pendingObject = nil
+            }) {
+                NavigationStack {
+                    toolsForm
+                        .navigationTitle("Strumenti del rilievo")
+                        .toolbar { Button("Chiudi") { showTools = false } }
+                }
+            }
+            .sheet(isPresented: $showElevation) {
+                SurveyElevationView(record: record, initialWall: selected, showPhotos: true) { index, photo in
+                    update(clearMerged: false) {
+                        if $0.wallPhotos == nil { $0.wallPhotos = [:] }
+                        $0.wallPhotos?[index] = photo
+                    }
+                }
+            }
+            .alert("Modifica rilievo", isPresented: Binding(get: { !error.isEmpty && !directMeasure && !showTools },
+                                                            set: { if !$0 { error = "" } })) {
+                Button("OK") { error = "" }
+            } message: { Text(error) }
             .navigationTitle("Modifica rilievo")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
@@ -110,40 +166,192 @@ struct SurveyPlanEditor: View {
                     }
                 }
                 ToolbarItem(placement: .secondaryAction) {
-                    Button("Torna indietro") {
-                        if let previous = history.popLast() { record = previous; error = "" }
+                    Button("Annulla modifica") {
+                        guard let previous = history.popLast() else { return }
+                        redoHistory.append(record)
+                        record = previous
+                        error = ""
                     }.disabled(history.isEmpty)
+                    Button("Ripristina modifica") {
+                        guard let next = redoHistory.popLast() else { return }
+                        history.append(record)
+                        record = next
+                        error = ""
+                    }.disabled(redoHistory.isEmpty)
                 }
             }
             .onDisappear { disto.stop() }
-            .sheet(isPresented: $directMeasure) {
+            .sheet(isPresented: $directMeasure, onDismiss: {
+                opening = pendingOpening
+                pendingOpening = nil
+            }) {
                 NavigationStack {
                     Form {
                         if let selectedWall {
                             LabeledContent("Misura attuale", value: selectedWall.length.formatted(.number.precision(.fractionLength(3))) + " m")
                         }
-                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
+                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
+                            .accessibilityIdentifier("wallOptionsLength")
                         DistoControls(connection: disto) { measure = String($0) }
-                        Button("Inserisci porta o finestra") {
+                        Button("Applica quota") {
+                            applyLength()
+                            if error.isEmpty { directMeasure = false }
+                        }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
+                        Button("Inserisci porta, finestra o portafinestra") {
+                            pendingOpening = newOpening
                             directMeasure = false
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { startOpening() }
                         }
                         if !error.isEmpty { Text(error).foregroundStyle(.red) }
                     }.navigationTitle("Parete " + String(selected + 1))
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { directMeasure = false } }
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Applica quota") {
-                                    applyLength()
-                                    if error.isEmpty { directMeasure = false }
-                                }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
-                            }
                         }
                 }
             }
             .sheet(item: $opening) { entry in
-                OpeningEditor(entry: entry, walls: record.walls, save: addOpening)
+                OpeningEditor(entry: entry, record: record, save: addOpening)
             }
+            .sheet(item: $objectEditor) { entry in
+                SurveyObjectEditor(item: entry, rooms: record.rooms ?? []) { value in
+                    update(clearMerged: false) { plan in
+                        var objects = plan.furniture ?? []
+                        if let index = objects.firstIndex(where: { $0.id == value.id }) {
+                            objects[index] = value
+                        } else { objects.append(value) }
+                        plan.furniture = objects
+                    }
+                    objectEditor = nil
+                }
+            }
+        }
+    }
+
+    private var toolsForm: some View {
+        Form {
+            if dragMode == .rooms, let rooms = record.rooms, !rooms.isEmpty {
+                Picker("Locale da spostare", selection: $roomIndex) {
+                    ForEach(rooms.indices, id: \.self) { Text(rooms[$0].name).tag($0) }
+                }
+                Text("Avvicina il locale a una parete parallela per agganciarlo.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } else if dragMode != .dimensions {
+                Text("Trascina in pianta l’elemento da spostare. Le aperture si agganciano alle pareti.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if !record.walls.isEmpty {
+                Section("Quote DISTO") {
+                    Picker("Parete", selection: $selected) {
+                        ForEach(record.walls.indices, id: \.self) { index in
+                            Text("Parete \(index + 1) · \(record.walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
+                        }
+                    }
+                    TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
+                    DistoControls(connection: disto) { measure = String($0) }
+                    Button("Applica alla parete", action: applyLength).accessibilityIdentifier("surveyApplyWallLength").disabled(measure.isEmpty)
+                }
+                Section("Spostamento parete") {
+                    TextField("Spostamento perpendicolare (m)", text: $wallOffset).keyboardType(.numbersAndPunctuation)
+                        .accessibilityIdentifier("surveyWallOffset")
+                    Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
+                }
+                Section("Angoli e spigoli") {
+                    TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
+                    Button("Applica angolo", action: applyAngle).disabled(endRotation.isEmpty)
+                    TextField("Sposta lo spigolo finale su X (m)", text: $cornerX).keyboardType(.numbersAndPunctuation)
+                    TextField("Sposta lo spigolo finale su Y (m)", text: $cornerZ).keyboardType(.numbersAndPunctuation)
+                    Button("Sposta spigolo", action: moveCorner).disabled(cornerX.isEmpty && cornerZ.isEmpty)
+                }
+                Section("Porte e finestre") {
+                    Button("Aggiungi apertura sulla parete \(selected + 1)") {
+                        pendingOpening = newOpening
+                        showTools = false
+                    }
+                    ForEach(typed) { item in
+                        Button { pendingOpening = item; showTools = false } label: {
+                            LabeledContent("Sposta o modifica " + item.kind.rawValue.lowercased(), value: "Parete \(item.wallIndex + 1) · \(item.width.formatted(.number.precision(.fractionLength(2)))) m")
+                        }
+                    }.onDelete(perform: deleteOpenings)
+                }
+                Section("Arredi, sanitari ed elettrodomestici") {
+                    Button("Aggiungi oggetto") { pendingObject = newObject(nil); showTools = false }
+                        .accessibilityIdentifier("addSurveyObject")
+                    ForEach(record.furniture ?? []) { item in
+                        Button(item.name) { pendingObject = item; showTools = false }
+                                                            .swipeActions {
+                                Button("Elimina", role: .destructive) { deleteObject(item.id) }
+                            }
+                    }
+                }
+                roomsSection
+            }
+            if !error.isEmpty { Text(error).foregroundStyle(.red) }
+        }
+    }
+
+    private func startObject(_ fixture: SurveyFixture? = nil) {
+        objectEditor = newObject(fixture)
+    }
+
+    private func newObject(_ fixture: SurveyFixture?) -> SurveyFurniture? {
+        let rooms = record.rooms ?? []
+        let center = rooms.indices.contains(roomIndex) ? rooms[roomIndex].center(in: record.walls) : nil
+        let fallback = selectedWall.map { (($0.x1 + $0.x2) / 2, ($0.z1 + $0.z2) / 2) } ?? (0, 0)
+        let position = center ?? fallback
+        let size = fixture?.size ?? (1, 0.6, 0.8)
+        var object = SurveyObjectPlacement.make(name: fixture?.rawValue ?? "", group: fixture == nil ? .furniture : .fixtures,
+            roomIndex: roomIndex, center: .init(x: position.0, z: position.1), width: size.0, depth: size.1,
+            angle: 0, height: size.2)
+        object?.fixture = fixture
+        return object
+    }
+
+    private func deleteObject(_ id: UUID) {
+        update(clearMerged: false) {
+            $0.furniture?.removeAll { $0.id == id }
+            $0.excludedFurniture?.remove(id)
+        }
+    }
+
+    private func dragElement(from start: SurveyPoint, offset: SurveyPoint) {
+        func distance(_ wall: SurveyWall, _ point: SurveyPoint) -> (gap: Double, position: Double) {
+            let length = wall.length
+            guard length > 0.001 else { return (.infinity, 0) }
+            let ux = (wall.x2 - wall.x1) / length, uz = (wall.z2 - wall.z1) / length
+            let projected = (point.x - wall.x1) * ux + (point.z - wall.z1) * uz
+            let position = min(length, max(0, projected))
+            return (hypot(point.x - wall.x1 - position * ux, point.z - wall.z1 - position * uz), position)
+        }
+        switch dragMode {
+        case .walls:
+            guard let index = record.walls.indices.min(by: { distance(record.walls[$0], start).gap < distance(record.walls[$1], start).gap }),
+                  distance(record.walls[index], start).gap <= 0.4 else { return }
+            selected = index
+            let wall = record.walls[index]
+            let normal = (-(wall.z2 - wall.z1) * offset.x + (wall.x2 - wall.x1) * offset.z) / wall.length
+            _ = shiftWall(wall, by: normal)
+        case .openings:
+            let candidates = typed.compactMap { item in item.symbol(in: record.walls).map { (item, $0.cut) } }
+            guard let (item, cut) = candidates.min(by: { distance($0.1, start).gap < distance($1.1, start).gap }),
+                  distance(cut, start).gap <= 0.4 else { return }
+            let end = SurveyPoint(x: (cut.x1 + cut.x2) / 2 + offset.x, z: (cut.z1 + cut.z2) / 2 + offset.z)
+            let walls = record.walls.indices.filter { record.walls[$0].length >= item.width }
+            guard let target = walls.min(by: { distance(record.walls[$0], end).gap < distance(record.walls[$1], end).gap }) else { return }
+            let index = distance(record.walls[target], end).gap <= 0.4 ? target : item.wallIndex
+            let wall = record.walls[index]
+            var moved = item
+            moved.wallIndex = index
+            moved.offset = min(wall.length - item.width, max(0, distance(wall, end).position - item.width / 2))
+            do { try addOpening(moved) } catch { self.error = error.localizedDescription }
+        case .furniture:
+            func gap(_ item: SurveyFurniture) -> Double {
+                item.outline.map { distance($0, start).gap }.min() ?? .infinity
+            }
+            guard let object = visibleObjects.min(by: { gap($0) < gap($1) }), gap(object) <= 0.6 else { return }
+            update(clearMerged: false) { plan in
+                guard let index = plan.furniture?.firstIndex(where: { $0.id == object.id }) else { return }
+                plan.furniture?[index] = object.transformed(originX: -offset.x, originZ: -offset.z)
+            }
+        case .dimensions, .rooms: break
         }
     }
 
@@ -163,10 +371,23 @@ struct SurveyPlanEditor: View {
         wallThickness = ""
     }
 
-    private func startOpening() {
-        guard let wall = selectedWall else { return }
+    private func startOpening() { opening = newOpening }
+
+    private var newOpening: SurveyOpening? {
+        guard let wall = selectedWall else { return nil }
         let width = min(0.8, wall.length)
-        opening = SurveyOpening(wallIndex: selected, offset: (wall.length - width) / 2, width: width)
+        let intervals = record.openings.compactMap { wall.openingInterval($0) }.sorted { $0.start < $1.start }
+        var spaces: [(Double, Double)] = []
+        var cursor = 0.0
+        for interval in intervals {
+            if interval.start > cursor { spaces.append((cursor, interval.start)) }
+            cursor = max(cursor, interval.end)
+        }
+        spaces.append((cursor, wall.length))
+        let free = spaces.max { $0.1 - $0.0 < $1.1 - $1.0 } ?? (0, wall.length)
+        let usable = min(width, free.1 - free.0)
+        guard usable >= 0.1 else { return SurveyOpening(wallIndex: selected, width: width) }
+        return SurveyOpening(wallIndex: selected, offset: (free.0 + free.1 - usable) / 2, width: usable)
     }
 
     private var activeRange: Range<Int>? {
@@ -247,11 +468,17 @@ struct SurveyPlanEditor: View {
 
     private func update(clearMerged: Bool = true, _ change: (inout SurveyRecord) -> Void) {
         history.append(record)
+        redoHistory.removeAll()
         var updated = record
         change(&updated)
         if clearMerged { updated.merged = nil }
         record = updated
         error = ""
+    }
+
+    private func saveInlineMeasure() {
+        applyLength()
+        if error.isEmpty { inlineMeasure = false; measureFocused = false }
     }
 
     private func applyLength() {
@@ -267,10 +494,15 @@ struct SurveyPlanEditor: View {
               (-5...5).contains(offset), abs(offset) >= 0.005 else {
             error = "Inserisci uno spostamento tra −5 e 5 m, diverso da zero."; return
         }
+        if shiftWall(wall, by: offset) { wallOffset = "" }
+    }
+
+    private func shiftWall(_ wall: SurveyWall, by offset: Double) -> Bool {
+        guard wall.length > 0.09, abs(offset) >= 0.005, abs(offset) <= 5 else { return false }
         let first = SurveyPoint(x: wall.x1, z: wall.z1)
         let dx = -(wall.z2 - wall.z1) / wall.length * offset
         let dz = (wall.x2 - wall.x1) / wall.length * offset
-        if moveEndpoint(wall, deltaX: dx, deltaZ: dz, additionalCorners: [first]) { wallOffset = "" }
+        return moveEndpoint(wall, deltaX: dx, deltaZ: dz, additionalCorners: [first])
     }
 
     private func applyAngle() {
@@ -481,6 +713,10 @@ struct SurveyPlanEditor: View {
                     plan.openings[index] = transform(opening)
                 }
             }
+            for index in (plan.meshes ?? []).indices {
+                guard let mesh = plan.meshes?[index], mesh.roomIndex == roomIndex else { continue }
+                plan.meshes?[index] = mesh.transformed(from: (from.0, 0, from.1), to: (to.0, 0, to.1), angle: angle)
+            }
             for index in (plan.furniture ?? []).indices where plan.furniture?[index].roomIndex == roomIndex {
                 let outline = plan.furniture?[index].outline.map(transform) ?? []
                 plan.furniture?[index].outline = outline
@@ -488,34 +724,172 @@ struct SurveyPlanEditor: View {
         }
     }
 }
-private struct OpeningEditor: View {
+private struct SurveyObjectEditor: View {
     @Environment(\.dismiss) private var dismiss
-    @State var entry: SurveyOpening
-    let walls: [SurveyWall]
-    let save: (SurveyOpening) throws -> Void
-    private var wallLength: Double { walls.indices.contains(entry.wallIndex) ? walls[entry.wallIndex].length : 0 }
-    @State private var error = ""
+    @State private var name: String
+    @State private var group: SurveyObjectGroup
+    @State private var fixture: SurveyFixture?
+    @State private var room: Int
+    @State private var x: String
+    @State private var z: String
+    @State private var width: String
+    @State private var depth: String
+    @State private var height: String
+    @State private var angle: String
+    @State private var problem = ""
+    let item: SurveyFurniture
+    let rooms: [SurveySpace]
+    let save: (SurveyFurniture) -> Void
+
+    init(item: SurveyFurniture, rooms: [SurveySpace], save: @escaping (SurveyFurniture) -> Void) {
+        self.item = item; self.rooms = rooms; self.save = save
+        _name = State(initialValue: item.name)
+        _group = State(initialValue: item.category)
+        _fixture = State(initialValue: item.fixture)
+        _room = State(initialValue: item.roomIndex)
+        let first = item.outline.first
+        let count = Double(max(1, item.outline.count))
+        _x = State(initialValue: String(item.outline.reduce(0.0) { $0 + $1.x1 } / count))
+        _z = State(initialValue: String(item.outline.reduce(0.0) { $0 + $1.z1 } / count))
+        _width = State(initialValue: String(first?.length ?? 1))
+        _depth = State(initialValue: String(item.outline.dropFirst().first?.length ?? 0.6))
+        _height = State(initialValue: item.heightM.map { String($0) } ?? "")
+        _angle = State(initialValue: String(first.map { atan2($0.z2 - $0.z1, $0.x2 - $0.x1) * 180 / .pi } ?? 0))
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                Picker("Parete di destinazione", selection: $entry.wallIndex) {
-                    ForEach(walls.indices, id: \.self) { index in
-                        Text("Parete \(index + 1) · \(walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
+                TextField("Nome", text: $name).accessibilityIdentifier("surveyObjectName")
+                Picker("Categoria", selection: $group) {
+                    ForEach(SurveyObjectGroup.allCases) { Text($0.title).tag($0) }
+                }
+                if group == .fixtures {
+                    Picker("Modello", selection: $fixture) {
+                        Text("Personalizzato").tag(nil as SurveyFixture?)
+                        ForEach(SurveyFixture.allCases) { Text($0.rawValue).tag(Optional($0)) }
+                    }.onChange(of: fixture) { choice in
+                        guard let choice else { return }
+                        name = choice.rawValue
+                        (width, depth, height) = (String(choice.size.0), String(choice.size.1), String(choice.size.2))
                     }
                 }
-                .onChange(of: entry.wallIndex) { _ in
-                    entry.offset = max(0, min(entry.offset, wallLength - entry.width))
+                if !rooms.isEmpty {
+                    Picker("Locale", selection: $room) {
+                        ForEach(rooms.indices, id: \.self) { Text(rooms[$0].name).tag($0) }
+                    }
+                }
+                TextField("Posizione X (m)", text: $x).keyboardType(.numbersAndPunctuation)
+                TextField("Posizione Y (m)", text: $z).keyboardType(.numbersAndPunctuation)
+                TextField("Lunghezza (m)", text: $width).keyboardType(.decimalPad)
+                TextField("Larghezza (m)", text: $depth).keyboardType(.decimalPad)
+                TextField("Altezza (m)", text: $height).keyboardType(.decimalPad)
+                TextField("Rotazione (°)", text: $angle).keyboardType(.numbersAndPunctuation)
+                if !problem.isEmpty { Text(problem).foregroundStyle(.red) }
+            }
+            .navigationTitle("Oggetto in pianta")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Applica", action: confirm).accessibilityIdentifier("applySurveyObject")
+                }
+            }
+        }
+    }
+
+    private func confirm() {
+        func number(_ value: String) -> Double? {
+            Double(value.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "."))
+                .flatMap { $0.isFinite ? $0 : nil }
+        }
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let meters = number(height)
+        guard !title.isEmpty, let px = number(x), let pz = number(z), abs(px) <= 10000, abs(pz) <= 10000,
+              let w = number(width), let d = number(depth), w <= 100, d <= 100,
+              let degrees = number(angle), abs(degrees) <= 360,
+              height.isEmpty || meters.map({ (0.03...100).contains($0) }) == true,
+              var object = SurveyObjectPlacement.make(id: item.id, name: title, group: group, confidence: item.confidence,
+                roomIndex: room, center: .init(x: px, z: pz), width: w, depth: d,
+                angle: degrees * .pi / 180, height: meters) else {
+            problem = "Controlla nome, coordinate e dimensioni."
+            return
+        }
+        object.fixture = group == .fixtures ? fixture : nil
+        object.facePhotos = item.facePhotos
+        object.baseM = item.baseM
+        save(object)
+    }
+}
+
+private struct OpeningEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var entry: SurveyOpening
+    @State private var offset: String
+    @State private var width: String
+    @State private var height: String
+    @State private var sill: String
+    @State private var error = ""
+    let record: SurveyRecord
+    let save: (SurveyOpening) throws -> Void
+
+    init(entry: SurveyOpening, record: SurveyRecord, save: @escaping (SurveyOpening) throws -> Void) {
+        self.record = record
+        self.save = save
+        var value = entry
+        value.leaves = value.leafCount
+        _entry = State(initialValue: value)
+        _offset = State(initialValue: Self.field(entry.offset))
+        _width = State(initialValue: Self.field(entry.width))
+        _height = State(initialValue: Self.field(entry.height))
+        _sill = State(initialValue: Self.field(entry.level))
+    }
+
+    private static func field(_ value: Double) -> String {
+        value.formatted(.number.grouping(.never).precision(.fractionLength(0...4)))
+    }
+
+    private var wallLength: Double {
+        record.walls.indices.contains(entry.wallIndex) ? record.walls[entry.wallIndex].length : 0
+    }
+
+    private var preview: SurveyOpening {
+        var value = entry
+        value.width = min(8, max(0.1, SurveyRecord.meters(width) ?? entry.width))
+        value.height = min(5, max(0.1, SurveyRecord.meters(height) ?? entry.height))
+        return value
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    SurveyOpeningPreview(opening: preview).frame(height: 205)
+                        .listRowInsets(EdgeInsets())
+                }
+                Picker("Parete di destinazione", selection: $entry.wallIndex) {
+                    ForEach(record.walls.indices, id: \.self) { index in
+                        Text("Parete \(index + 1) · \(SurveyCanvas.measure(record.walls[index].length))").tag(index)
+                    }
+                }.onChange(of: entry.wallIndex) { _ in
+                    offset = Self.field(max(0, min(SurveyRecord.meters(offset) ?? 0,
+                        wallLength - (SurveyRecord.meters(width) ?? 0))))
                 }
                 Picker("Tipo", selection: $entry.kind) {
                     ForEach(SurveyOpeningKind.allCases) { Text($0.rawValue).tag($0) }
+                }.onChange(of: entry.kind) { kind in
+                    height = kind == .window ? "1,2" : "2,1"
+                    sill = kind == .window ? "0,9" : "0"
                 }
-                dimension("Posizione dall’inizio parete (m)", value: $entry.offset)
-                dimension("Larghezza (m)", value: $entry.width)
-                dimension("Altezza (m)", value: $entry.height)
-                if entry.kind.glazed { dimension("Quota davanzale o soglia (m)", value: $entry.sill) }
+                dimension("Distanza dall’inizio (m)", value: $offset)
+                dimension("Larghezza (m)", value: $width)
+                dimension("Altezza (m)", value: $height)
+                if entry.kind == .window {
+                    dimension("Quota davanzale (m)", value: $sill)
+                } else if entry.kind == .french {
+                    LabeledContent("Soglia", value: "A quota pavimento (0 m)")
+                }
+                Stepper("Ante \(entry.leaves)", value: $entry.leaves, in: 1...5)
                 if entry.kind == .door || entry.kind == .french {
-                    Stepper("Ante: \(entry.leaves)", value: $entry.leaves, in: 1...2)
                     if entry.leaves == 1 { Toggle("Inverti cerniera", isOn: $entry.reverseHinge) }
                     Toggle("Inverti verso di apertura", isOn: $entry.reverseSwing)
                 }
@@ -524,28 +898,35 @@ private struct OpeningEditor: View {
             .navigationTitle("Porte e finestre")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Salva") {
-                        guard (0...wallLength).contains(entry.offset), entry.width >= 0.1, entry.width <= wallLength,
-                              entry.offset + entry.width <= wallLength + 0.0001,
-                              (0.1...5).contains(entry.height), (0...5).contains(entry.sill) else {
-                            error = "Controlla le misure, l’apertura deve rientrare nella parete."
-                            return
-                        }
-                        do { try save(entry) } catch { self.error = error.localizedDescription }
-                    }
-                }
+                ToolbarItem(placement: .confirmationAction) { Button("Salva", action: confirm) }
             }
         }
     }
 
-    private func dimension(_ label: String, value: Binding<Double>) -> some View {
+    private func confirm() {
+        guard let position = SurveyRecord.meters(offset), let w = SurveyRecord.meters(width),
+              let h = SurveyRecord.meters(height), let level = entry.kind == .window ? SurveyRecord.meters(sill) : 0,
+              position >= 0, w >= 0.1, position + w <= wallLength + 0.0001,
+              (0.1...5).contains(h), (0...5).contains(level),
+              level + h <= (record.wallHeight(entry.wallIndex) ?? 5) + 0.001 else {
+            error = "Controlla che posizione, larghezza, altezza e davanzale rientrino nella parete."
+            return
+        }
+        var value = entry
+        value.offset = position
+        value.width = w
+        value.height = h
+        value.sill = level
+        do { try save(value) } catch { self.error = error.localizedDescription }
+    }
+
+    private func dimension(_ label: String, value: Binding<String>) -> some View {
         LabeledContent(label) {
-            TextField("Metri", value: value, format: .number.precision(.fractionLength(0...3)))
-                .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+            TextField("Metri", text: value).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
         }
     }
 }
+
 struct SurveySketchView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var planName: String

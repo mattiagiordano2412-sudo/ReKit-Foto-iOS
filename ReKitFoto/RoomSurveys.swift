@@ -1,4 +1,6 @@
 import SwiftUI
+import CoreImage
+import simd
 import RoomPlan
 import ARKit
 import AVFoundation
@@ -10,14 +12,20 @@ struct RoomSurveysView: View {
     let projectId: String
     let roomName: String
     @State private var records: [SurveyRecord] = []
-    @State private var scanning = false
-    @State private var useGuided = true
+    private enum CaptureMode: String, Identifiable {
+        case guided, lidar
+        #if DEBUG && targetEnvironment(simulator)
+        case sample
+        #endif
+        var id: Self { self }
+    }
+
+    @State private var capture: CaptureMode?
     @State private var recordVideos = false
     @State private var sketch = false
     @State private var newlySaved: SurveyRecord?
-    @State private var draft: SurveyDraft?
-    @State private var completedPlan: SurveyRecord?
     @State private var appendTarget: SurveyRecord?
+    @State private var pendingCaptureError: String?
     @State private var problem = ""
 
     private var folder: URL {
@@ -31,17 +39,24 @@ struct RoomSurveysView: View {
                     Label("Disegna un locale in pianta", systemImage: "square.dashed")
                 }.accessibilityIdentifier("drawRoom")
                 Button {
-                    appendTarget = nil; useGuided = true; scanning = true
+                    appendTarget = nil; capture = .guided
                 } label: {
                     Label("Scansiona la casa · Segna gli angoli", systemImage: "viewfinder")
                 }.accessibilityIdentifier("guidedSurvey")
                 if SurveyCameraController.canScanAutomatically {
                     Button {
-                        appendTarget = nil; useGuided = false; scanning = true
+                        appendTarget = nil; capture = .lidar
                     } label: {
                         Label("Scansione LiDAR · Rileva aperture e arredi", systemImage: "cube")
                     }.accessibilityIdentifier("lidarSurvey")
                 }
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.environment["REKIT_UI_FIXTURE"] == "scan" {
+                    Button("Verifica scansione campione") {
+                        capture = .sample
+                    }.accessibilityIdentifier("surveyScanFixture")
+                }
+                #endif
                 Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
                 Text("Per inserire aperture e arredi in automatico, usa la scansione LiDAR. Puoi salvare anche il video.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -49,7 +64,7 @@ struct RoomSurveysView: View {
             ForEach(records) { record in
                 NavigationLink(record.isDraft == true ? "Riprendi bozza · " + record.name : record.name) {
                     detail(record)
-                }
+                }.accessibilityIdentifier("savedSurvey-\(record.name)")
             }
         }
         .navigationTitle("Disegna rilievo")
@@ -63,43 +78,65 @@ struct RoomSurveysView: View {
         .navigationDestination(isPresented: Binding(get: { newlySaved != nil }, set: { if !$0 { newlySaved = nil } })) {
             if let newlySaved { detail(newlySaved) }
         }
-        .fullScreenCover(isPresented: $scanning, onDismiss: { discardDraft(); completedPlan = nil; appendTarget = nil; reload() }) {
-            if let completedPlan {
-                NavigationStack {
-                    detail(completedPlan, canScan: false).toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { scanning = false } }
-                    }
-                }
-            } else if let draft {
-                SurveyReview(draft: draft, projectId: projectId) { record in
+        .fullScreenCover(item: $capture, onDismiss: finishPresentation) { mode in
+            SurveyCaptureFlow(firstRoomName: roomName, projectId: projectId, recordVideos: recordVideos,
+                useGuided: mode == .guided, initialDraft: initialDraft(mode), save: { record, draft in
                     var destination = appendTarget?.appending(record, includeVideos: true) ?? record
                     if record.isDraft == true { destination.isDraft = true }
                     try save(destination, from: draft)
-                    discardDraft()
-                    completedPlan = destination
-                } cancel: { discardDraft(); scanning = false }
-            } else {
-                NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
-                    switch outcome {
-                    case .success(let measured): draft = measured
-                    case .failure(let error):
-                        scanning = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { problem = error.localizedDescription }
-                    }
-                } cancelled: { scanning = false }.ignoresSafeArea()
-            }
+                    return destination
+                }, detail: { detail($0, canScan: false) }, close: { capture = nil }, failed: {
+                    pendingCaptureError = $0.localizedDescription
+                    capture = nil
+                })
         }
         .alert("Disegna rilievo", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
     }
 
+    private func initialDraft(_ mode: CaptureMode) -> SurveyDraft? {
+        #if DEBUG && targetEnvironment(simulator)
+        if mode == .sample { return Self.simulatedScan() }
+        #endif
+        return nil
+    }
+
+    private func finishPresentation() {
+        appendTarget = nil
+        if let pendingCaptureError {
+            problem = pendingCaptureError
+            self.pendingCaptureError = nil
+        }
+        reload()
+    }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private static func simulatedScan() -> SurveyDraft {
+        let points = SurveySketch.rectangle(width: 4, depth: 3)
+        let walls = points.indices.map { index in
+            let a = points[index], b = points[(index + 1) % points.count]
+            return SurveyWall(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+        }
+        let objects = [
+            SurveyObjectPlacement.make(name: "Divano", group: .furniture, confidence: "Alta", roomIndex: 0,
+                center: .init(x: 2, z: 1.5), width: 1.8, depth: 0.8, angle: 0, height: 0.9),
+            SurveyObjectPlacement.make(name: "Lavabo", group: .fixtures, confidence: "Media", roomIndex: 0,
+                center: .init(x: 3, z: 0.75), width: 0.6, depth: 0.4, angle: 0, height: 0.8)
+        ].compactMap { $0 }
+        let opening = SurveyOpening(wallIndex: 0, kind: .french, offset: 1, width: 1.2)
+        let cuts = [opening.symbol(in: walls)?.cut].compactMap { $0 }
+        return .init(walls: walls, openings: cuts, area: 12, method: "roomplan-lidar-house",
+                     rooms: [.init(name: "Soggiorno", wallStart: 0, wallCount: 4, method: "roomplan-lidar", areaM2: 12)],
+                     furniture: objects, specifiedOpenings: [opening])
+    }
+    #endif
+
     private func detail(_ record: SurveyRecord, canScan: Bool = true) -> some View {
         SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord,
                      otherPlans: records.filter { $0.id != record.id }, onScan: canScan ? { target in
                          appendTarget = target
-                         useGuided = true
-                         scanning = true
+                         capture = SurveyCameraController.canScanAutomatically ? .lidar : .guided
                      } : nil)
     }
 
@@ -131,13 +168,7 @@ struct RoomSurveysView: View {
     private func saveEditedRecord(_ record: SurveyRecord) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(record).write(to: folder.appendingPathComponent(record.id + ".json"), options: .atomic)
-        if completedPlan?.id == record.id { completedPlan = record }
         reload()
-    }
-
-    private func discardDraft() {
-        if let temporaryFolder = draft?.temporaryVideoFolder { try? FileManager.default.removeItem(at: temporaryFolder) }
-        draft = nil
     }
 
     private func reload() {
@@ -150,6 +181,67 @@ struct RoomSurveysView: View {
             guard let bytes = try? Data(contentsOf: $0) else { return nil }
             return try? JSONDecoder().decode(SurveyRecord.self, from: bytes)
         }
+    }
+}
+
+private struct SurveyCaptureFlow<Detail: View>: View {
+    @State private var draft: SurveyDraft?
+    @State private var completedPlan: SurveyRecord?
+    let firstRoomName: String
+    let projectId: String
+    let recordVideos: Bool
+    let useGuided: Bool
+    let save: (SurveyRecord, SurveyDraft) throws -> SurveyRecord
+    let detail: (SurveyRecord) -> Detail
+    let close: () -> Void
+    let failed: (Error) -> Void
+
+    init(firstRoomName: String, projectId: String, recordVideos: Bool, useGuided: Bool, initialDraft: SurveyDraft?,
+         save: @escaping (SurveyRecord, SurveyDraft) throws -> SurveyRecord, detail: @escaping (SurveyRecord) -> Detail,
+         close: @escaping () -> Void, failed: @escaping (Error) -> Void) {
+        self.firstRoomName = firstRoomName
+        self.projectId = projectId
+        self.recordVideos = recordVideos
+        self.useGuided = useGuided
+        self.save = save
+        self.detail = detail
+        self.close = close
+        self.failed = failed
+        _draft = State(initialValue: initialDraft)
+    }
+
+    var body: some View {
+        ZStack {
+            if let completedPlan {
+                NavigationStack {
+                    detail(completedPlan).toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Chiudi", action: close).accessibilityIdentifier("closeSavedScan")
+                        }
+                    }
+                }
+            } else if let draft {
+                SurveyReview(draft: draft, projectId: projectId) { record in
+                    completedPlan = try save(record, draft)
+                    discardDraft()
+                } cancel: {
+                    discardDraft()
+                    close()
+                }
+            } else {
+                NativeRoomScanner(firstRoomName: firstRoomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
+                    switch outcome {
+                    case .success(let measured): draft = measured
+                    case .failure(let error): failed(error)
+                    }
+                } cancelled: { close() }.ignoresSafeArea()
+            }
+        }.onDisappear(perform: discardDraft)
+    }
+
+    private func discardDraft() {
+        if let temporaryFolder = draft?.temporaryVideoFolder { try? FileManager.default.removeItem(at: temporaryFolder) }
+        draft = nil
     }
 }
 
@@ -186,6 +278,7 @@ private struct SurveyReview: View {
     var body: some View {
         NavigationStack {
             Form {
+                SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 SurveyCanvas(walls: (showReference ? draft.walls : drawing.walls).map { $0.transformed(scale: factor) },
                              openings: drawing.openings.map { $0.transformed(scale: factor) },
                              furniture: visibleFurniture,
@@ -209,7 +302,6 @@ private struct SurveyReview: View {
                         }
                     }
                 }
-                SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 if !draft.videos.isEmpty {
                     Label("\(draft.videos.count) video dei locali", systemImage: "video")
                 }
@@ -254,6 +346,7 @@ private struct SurveyReview: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla", action: cancel) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Salva") { commit(asDraft: false) }.disabled(!canSave)
+                        .accessibilityIdentifier("commitScan")
                 }
             }
         }
@@ -274,7 +367,9 @@ private struct SurveyReview: View {
                 furniture: draft.furniture.map { $0.transformed(scale: factor) },
                 excludedFurniture: excluded, merged: draft.merged?.transformed(scale: factor),
                 videos: draft.videos.isEmpty ? nil : draft.videos,
-                specifiedOpenings: draft.specifiedOpenings.map { $0.scaled(factor) }, isDraft: asDraft))
+                specifiedOpenings: draft.specifiedOpenings.map { $0.scaled(factor) }, isDraft: asDraft,
+                measuredWallHeights: draft.measuredWallHeights?.mapValues { $0 * factor },
+                meshes: draft.meshes?.map { $0.transformed(scale: factor) }))
         } catch { self.error = error.localizedDescription }
     }
 
@@ -300,13 +395,31 @@ struct SurveyCanvas: View {
     var openingSymbols: [SurveyWall] = []
     var draggingWalls: Range<Int>?
     var onDrag: ((SurveyPoint) -> Void)?
+    var onElementDrag: ((SurveyPoint, SurveyPoint) -> Void)?
+    var interactiveViewport = false
+    var viewportReset = 0
     @State private var drag: CGSize = .zero
+    @State private var pan: CGSize = .zero
+    @State private var scale = 1.0
+    @GestureState private var pinch = 1.0
+
+    private var pans: Bool { interactiveViewport && onDrag == nil && onElementDrag == nil }
+
+    private func fit(_ size: CGSize) -> Projection? {
+        Projection(walls: walls, size: size,
+                   angle: interactiveViewport ? Projection.angle(walls, size: size) : 0,
+                   zoom: max(0.65, min(9, scale * pinch)),
+                   pan: CGSize(width: pan.width + (pans ? drag.width : 0),
+                               height: pan.height + (pans ? drag.height : 0)))
+    }
 
     var body: some View {
         GeometryReader { proxy in
             Canvas { context, size in
-                guard let projection = Projection(walls: walls, size: size) else { return }
+                guard let projection = fit(size) else { return }
                 let point = projection.point
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+                projection.drawGrid(context, size: size)
                 if let draggingWalls {
                     var moving = Path()
                     for index in draggingWalls where walls.indices.contains(index) {
@@ -323,13 +436,13 @@ struct SurveyCanvas: View {
                         path.move(to: point(border.x1, border.z1))
                         path.addLine(to: point(border.x2, border.z2))
                     }
-                    context.stroke(path, with: .color(.secondary), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
+                    context.stroke(path, with: .color(Color(white: 0.40)), style: StrokeStyle(lineWidth: 1, dash: [4, 2]))
                 }
                 for wall in walls.flatMap({ $0.cut(at: openings) }) {
                     var path = Path()
                     path.move(to: point(wall.x1, wall.z1))
                     path.addLine(to: point(wall.x2, wall.z2))
-                    context.stroke(path, with: .color(.primary), lineWidth: 2)
+                    context.stroke(path, with: .color(.black), lineWidth: 2)
                 }
                 for opening in openings {
                     var path = Path()
@@ -357,14 +470,11 @@ struct SurveyCanvas: View {
                 }
                 for (index, wall) in walls.enumerated() {
                     if index != reference && walls.count > 12 && wall.length * projection.scale < 54 { continue }
-                    let label = "\(index + 1) · \(wall.length.formatted(.number.precision(.fractionLength(2)))) m"
-                    let center = point((wall.x1 + wall.x2) / 2, (wall.z1 + wall.z2) / 2)
-                    let text = context.resolve(Text(label).font(.system(size: 11, weight: .semibold)).foregroundColor(.primary))
-                    let bounds = text.measure(in: size)
-                    context.fill(Path(roundedRect: CGRect(x: center.x - bounds.width / 2 - 3,
-                        y: center.y - bounds.height / 2 - 2, width: bounds.width + 6, height: bounds.height + 4), cornerRadius: 3),
-                        with: .color(Color(uiColor: .secondarySystemBackground)))
-                    context.draw(text, at: center)
+                    let a = point(wall.x1, wall.z1), b = point(wall.x2, wall.z2)
+                    guard let line = Self.dimensionLine(a, b, outside: projection.center) else { continue }
+                    let color: Color = .black
+                    SurveyDimension.draw(context, a: a, b: b, offset: line.offset,
+                                         label: Self.measure(wall.length), color: color)
                 }
             }
             .contentShape(Rectangle())
@@ -372,11 +482,24 @@ struct SurveyCanvas: View {
                 .onChanged { drag = $0.translation }
                 .onEnded { event in
                     drag = .zero
-                    guard let onDrag, let projection = Projection(walls: walls, size: proxy.size) else { return }
-                    onDrag(SurveyPoint(x: Double(event.translation.width) / projection.scale, z: Double(event.translation.height) / projection.scale))
-                }, including: onDrag == nil ? .none : .gesture)
+                    if pans {
+                        pan.width += event.translation.width
+                        pan.height += event.translation.height
+                        return
+                    }
+                    guard let projection = fit(proxy.size) else { return }
+                    let from = projection.world(event.startLocation), to = projection.world(event.location)
+                    let offset = SurveyPoint(x: to.x - from.x, z: to.z - from.z)
+                    onDrag?(offset)
+                    onElementDrag?(projection.world(event.startLocation), offset)
+                }, including: !pans && onDrag == nil && onElementDrag == nil ? .none : .gesture)
+            .simultaneousGesture(MagnificationGesture()
+                .updating($pinch) { value, state, _ in state = value }
+                .onEnded { scale = max(0.65, min(9, scale * $0)) },
+                including: interactiveViewport ? .gesture : .none)
+            .onChange(of: viewportReset) { _ in scale = 1; pan = .zero }
             .simultaneousGesture(SpatialTapGesture().onEnded { event in
-                guard let wallPicked, let projection = Projection(walls: walls, size: proxy.size) else { return }
+                guard let wallPicked, let projection = fit(proxy.size) else { return }
                 var distance: CGFloat = 22
                 var selected: Int?
                 for (index, wall) in walls.enumerated() {
@@ -385,37 +508,141 @@ struct SurveyCanvas: View {
                     guard lengthSquared > 0 else { continue }
                     let x = event.location.x - a.x, y = event.location.y - a.y
                     let t = max(0, min(1, (x * dx + y * dy) / lengthSquared))
-                    let gap = hypot(x - t * dx, y - t * dy)
+                    let wallGap = hypot(x - t * dx, y - t * dy)
+                    let quoteGap = Self.dimensionLine(a, b, outside: projection.center).map {
+                        hypot(event.location.x - $0.label.x, event.location.y - $0.label.y)
+                    } ?? .infinity
+                    let gap = min(wallGap, quoteGap)
                     if gap < distance { distance = gap; selected = index }
                 }
                 if let selected { wallPicked(selected) }
-            }, including: wallPicked == nil || onDrag != nil ? .none : .gesture)
+            }, including: wallPicked == nil || onDrag != nil || onElementDrag != nil ? .none : .gesture)
         }.frame(minHeight: 250).accessibilityLabel("Planimetria quotata")
     }
 
-    private struct Projection {
-        let minX: Double
-        let minZ: Double
-        let left: Double
-        let top: Double
-        let scale: Double
+    static func measure(_ length: Double) -> String {
+        length.formatted(.number.precision(.fractionLength(2))) + " m"
+    }
 
-        init?(walls: [SurveyWall], size: CGSize) {
-            let xs = walls.flatMap { [$0.x1, $0.x2] }, zs = walls.flatMap { [$0.z1, $0.z2] }
-            guard let minX = xs.min(), let maxX = xs.max(), let minZ = zs.min(), let maxZ = zs.max() else { return nil }
-            let width = maxX - minX, height = maxZ - minZ
-            let scale = min((Double(size.width) - 62) / max(width, 0.1), (Double(size.height) - 62) / max(height, 0.1))
-            guard scale.isFinite, scale > 0 else { return nil }
-            self.minX = minX
-            self.minZ = minZ
-            self.scale = scale
-            left = (Double(size.width) - width * scale) / 2
-            top = (Double(size.height) - height * scale) / 2
+    private static func dimensionLine(_ a: CGPoint, _ b: CGPoint, outside center: CGPoint)
+        -> (offset: CGVector, label: CGPoint)? {
+        let span = hypot(b.x - a.x, b.y - a.y)
+        guard span > 12 else { return nil }
+        let mid = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
+        let nx = -(b.y - a.y) / span, ny = (b.x - a.x) / span
+        let sign: CGFloat = nx * (mid.x - center.x) + ny * (mid.y - center.y) >= 0 ? 1 : -1
+        let offset = CGVector(dx: 24 * nx * sign, dy: 24 * ny * sign)
+        return (offset, CGPoint(x: mid.x + offset.dx, y: mid.y + offset.dy))
+    }
+
+    private struct Projection {
+        let rotatedX: Double
+        let rotatedZ: Double
+        let center: CGPoint
+        let scale: Double
+        let c: Double
+        let s: Double
+
+        static func angle(_ walls: [SurveyWall], size: CGSize) -> Double {
+            let longest = walls.map(\.length).max() ?? 0
+            guard longest > 0, let edge = walls.filter({ $0.length > longest * 0.25 }).max(by: {
+                ($0.z1 + $0.z2) < ($1.z1 + $1.z2)
+            }) else { return 0 }
+            var rotation = -atan2(edge.z2 - edge.z1, edge.x2 - edge.x1)
+            if size.width > size.height { rotation += .pi / 2 }
+            let z = (edge.z1 + edge.z2) / 2, x = (edge.x1 + edge.x2) / 2
+            let cx = walls.reduce(0.0) { $0 + ($1.x1 + $1.x2) / 2 } / Double(walls.count)
+            let cz = walls.reduce(0.0) { $0 + ($1.z1 + $1.z2) / 2 } / Double(walls.count)
+            let lateral = (x - cx) * cos(rotation) - (z - cz) * sin(rotation)
+            let vertical = (x - cx) * sin(rotation) + (z - cz) * cos(rotation)
+            if (size.width > size.height ? lateral : vertical) < 0 { rotation += .pi }
+            return rotation
+        }
+
+        init?(walls: [SurveyWall], size: CGSize, angle: Double, zoom: Double, pan: CGSize) {
+            let c = cos(angle), s = sin(angle)
+            let points = walls.flatMap { [($0.x1, $0.z1), ($0.x2, $0.z2)] }
+            let xs = points.map { $0.0 * c - $0.1 * s }, zs = points.map { $0.0 * s + $0.1 * c }
+            guard let loX = xs.min(), let hiX = xs.max(), let loZ = zs.min(), let hiZ = zs.max() else { return nil }
+            let unit = min((Double(size.width) - 90) / max(hiX - loX, 0.1),
+                           (Double(size.height) - 90) / max(hiZ - loZ, 0.1)) * zoom
+            guard unit.isFinite, unit > 0 else { return nil }
+            rotatedX = (loX + hiX) / 2
+            rotatedZ = (loZ + hiZ) / 2
+            center = CGPoint(x: size.width / 2 + pan.width, y: size.height / 2 + pan.height)
+            scale = unit
+            self.c = c
+            self.s = s
+        }
+
+        func drawGrid(_ context: GraphicsContext, size: CGSize) {
+            let step = scale >= 500 ? 0.01 : scale >= 110 ? 0.10 : scale >= 35 ? 0.25 : 0.50
+            let spacing = scale * step
+            let subdivisions = Int((1 / step).rounded())
+            var minor = Path(), major = Path()
+            func vertical(_ x: Double, in path: inout Path) {
+                path.move(to: CGPoint(x: x, y: 0))
+                path.addLine(to: CGPoint(x: x, y: size.height))
+            }
+            func horizontal(_ y: Double, in path: inout Path) {
+                path.move(to: CGPoint(x: 0, y: y))
+                path.addLine(to: CGPoint(x: size.width, y: y))
+            }
+            let originX = center.x - rotatedX * scale, originY = center.y - rotatedZ * scale
+            let firstX = Int(floor(-originX / spacing)), lastX = Int(ceil((size.width - originX) / spacing))
+            let firstY = Int(floor(-originY / spacing)), lastY = Int(ceil((size.height - originY) / spacing))
+            for i in firstX...lastX {
+                let x = originX + Double(i) * spacing
+                if i.isMultiple(of: subdivisions) { vertical(x, in: &major) } else { vertical(x, in: &minor) }
+            }
+            for i in firstY...lastY {
+                let y = originY + Double(i) * spacing
+                if i.isMultiple(of: subdivisions) { horizontal(y, in: &major) } else { horizontal(y, in: &minor) }
+            }
+            context.stroke(minor, with: .color(Color(white: 0.93)), lineWidth: 0.45)
+            context.stroke(major, with: .color(Color(white: 0.86)), lineWidth: 0.65)
+        }
+
+        func world(_ point: CGPoint) -> SurveyPoint {
+            let x = rotatedX + (Double(point.x) - center.x) / scale
+            let z = rotatedZ + (Double(point.y) - center.y) / scale
+            return .init(x: x * c + z * s, z: -x * s + z * c)
         }
 
         func point(_ x: Double, _ z: Double) -> CGPoint {
-            CGPoint(x: left + (x - minX) * scale, y: top + (z - minZ) * scale)
+            CGPoint(x: center.x + (x * c - z * s - rotatedX) * scale,
+                    y: center.y + (x * s + z * c - rotatedZ) * scale)
         }
+    }
+}
+
+enum SurveyDimension {
+    static func draw(_ context: GraphicsContext, a: CGPoint, b: CGPoint, offset: CGVector,
+                     label: String, color: Color = .primary) {
+        let start = CGPoint(x: a.x + offset.dx, y: a.y + offset.dy)
+        let end = CGPoint(x: b.x + offset.dx, y: b.y + offset.dy)
+        let length = max(hypot(offset.dx, offset.dy), 1)
+        let ux = offset.dx / length, uy = offset.dy / length
+        let direction = hypot(b.x - a.x, b.y - a.y)
+        guard direction > 1 else { return }
+        let tx = (b.x - a.x) / direction, ty = (b.y - a.y) / direction
+        var path = Path()
+        for (origin, mark) in [(a, start), (b, end)] {
+            path.move(to: CGPoint(x: origin.x + ux * 4, y: origin.y + uy * 4))
+            path.addLine(to: CGPoint(x: mark.x + ux * 5, y: mark.y + uy * 5))
+            path.move(to: CGPoint(x: mark.x - (tx + ux) * 3, y: mark.y - (ty + uy) * 3))
+            path.addLine(to: CGPoint(x: mark.x + (tx + ux) * 3, y: mark.y + (ty + uy) * 3))
+        }
+        path.move(to: start)
+        path.addLine(to: end)
+        context.stroke(path, with: .color(color), lineWidth: 0.8)
+        let center = CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2)
+        let text = context.resolve(Text(label).font(.system(size: 11, weight: .semibold)).foregroundColor(color))
+        let bounds = text.measure(in: CGSize(width: 160, height: 36))
+        context.fill(Path(roundedRect: CGRect(x: center.x - bounds.width / 2 - 3, y: center.y - bounds.height / 2 - 1,
+                     width: bounds.width + 6, height: bounds.height + 2), cornerRadius: 2),
+                     with: .color(.white))
+        context.draw(text, at: center)
     }
 }
 
@@ -449,6 +676,14 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private var video: LiDARVideoRecorder?
     private var videoTimer: CADisplayLink?
     private var firstVideoTimestamp: TimeInterval?
+    private var meshAnchors: [ARMeshAnchor] = []
+    private var textureFrames: [SurveyTextureFrame] = []
+    private var textureTimestamp: TimeInterval = -.infinity
+    private var lastProgressUpdate: TimeInterval = -.infinity
+    private var lidarRuns = 0
+    private var automaticStart: Task<Void, Never>?
+    private var startupTimeout: Task<Void, Never>?
+    private let textureContext = CIContext(options: [.cacheIntermediates: false])
     private var transferredVideos = false
     private var lidar: RoomCaptureView?
     private var guided: ARSCNView?
@@ -480,12 +715,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        if #available(iOS 17.0, *), !useGuided, Self.canScanAutomatically {
-            let capture = RoomCaptureView(frame: view.bounds, arSession: worldSession)
-            capture.delegate = self
-            lidar = capture
-            addCamera(capture)
-            controls(text: "Inizia la ripresa e inquadra pavimento, pareti e aperture.", actions: [])
+        if !useGuided, Self.canScanAutomatically {
+            controls(text: "Apertura della fotocamera e avvio del LiDAR…", actions: [])
         } else if ARWorldTrackingConfiguration.isSupported {
             let camera = ARSCNView(frame: view.bounds)
             guided = camera
@@ -521,7 +752,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        guard !started, !completed, lidar != nil || guided != nil else { return }
+        guard !started, !completed, (!useGuided && Self.canScanAutomatically) || guided != nil else { return }
         started = true
         AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
             DispatchQueue.main.async {
@@ -530,8 +761,15 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                     self.finish(.failure(SurveyError(message: "Abilita l’accesso alla fotocamera per fare il rilievo.")))
                     return
                 }
-                if self.lidar != nil {
+                if #available(iOS 17.0, *), !self.useGuided, Self.canScanAutomatically {
+                    self.worldSession.run(Self.meshConfiguration())
+                    let capture = RoomCaptureView(frame: self.view.bounds, arSession: self.worldSession)
+                    capture.delegate = self
+                    self.lidar = capture
+                    self.addCamera(capture)
+                    self.view.layoutIfNeeded()
                     self.refreshCaptureButton()
+                    self.beginLiDARWhenReady()
                 } else if let camera = self.guided {
                     let config = ARWorldTrackingConfiguration()
                     config.planeDetection = [.horizontal]
@@ -544,7 +782,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private func addCamera(_ camera: UIView) {
         camera.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(camera)
+        view.insertSubview(camera, at: 0)
         NSLayoutConstraint.activate([camera.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             camera.trailingAnchor.constraint(equalTo: view.trailingAnchor), camera.topAnchor.constraint(equalTo: view.topAnchor),
             camera.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
@@ -562,7 +800,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         prompt.textColor = .white
         prompt.numberOfLines = 0
         stack.addArrangedSubview(prompt)
-        if lidar != nil || guided != nil {
+        if (!useGuided && Self.canScanAutomatically) || guided != nil {
             let button = UIButton(type: .system)
             button.tintColor = .white
             button.addAction(UIAction { [weak self] _ in
@@ -604,7 +842,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         let closing: [ (String, () -> Void) ] = [
             ("Verifica pianta del piano", { [weak self] in self?.finishFloor() }),
             ("Rimuovi ultimo locale", { [weak self] in self?.removeLastRoom() })]
-        if lidar != nil || guided != nil { addRow(closing) }
+        if (!useGuided && Self.canScanAutomatically) || guided != nil { addRow(closing) }
         stack.addArrangedSubview(makeButton("Esci") { [weak self] in self?.stop(); self?.cancelled() })
         recordingIndicator.text = "  ● REC  "
         recordingIndicator.font = .monospacedDigitSystemFont(ofSize: 16, weight: .bold)
@@ -626,6 +864,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     func stop() {
         completed = true
+        automaticStart?.cancel()
+        startupTimeout?.cancel()
         lidar?.delegate = nil
         if active { lidar?.captureSession.stop() }
         if #available(iOS 17.0, *) { lidar?.captureSession.arSession.pause() }
@@ -637,19 +877,59 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         if !transferredVideos { try? FileManager.default.removeItem(at: recordingFolder) }
     }
 
+    private static func meshConfiguration() -> ARWorldTrackingConfiguration {
+        let configuration = ARWorldTrackingConfiguration()
+        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
+            configuration.sceneReconstruction = .meshWithClassification
+        } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+            configuration.sceneReconstruction = .mesh
+        }
+        return configuration
+    }
+
+    private func beginLiDARWhenReady() {
+        automaticStart?.cancel()
+        automaticStart = Task { @MainActor [weak self] in
+            for _ in 0..<20 {
+                guard !Task.isCancelled, let self, !self.completed, !self.active else { return }
+                if self.worldSession.currentFrame != nil { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard !Task.isCancelled, let self, self.viewIfLoaded?.window != nil else { return }
+            self.startLiDAR()
+        }
+    }
+
     private func startLiDAR() {
         guard let lidar, started, !active, !processing, !completed,
               AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
         active = true
-        prompt.text = recordVideos ? "Video e scansione LiDAR in corso. Inquadra pavimento, pareti e aperture."
-            : "Scansione LiDAR in corso. Inquadra pavimento, pareti e aperture."
+        prompt.text = recordVideos ? "Video e mesh LiDAR in corso. Riprendi gli oggetti da più lati."
+            : "Scansione LiDAR in corso. Riprendi gli oggetti da più lati."
         refreshCaptureButton()
-        startVideo(session: worldSession)
+        textureFrames.removeAll(keepingCapacity: true)
+        meshAnchors.removeAll(keepingCapacity: true)
+        textureTimestamp = -.infinity
+        lastProgressUpdate = -.infinity
+        if lidarRuns > 0 {
+            worldSession.run(Self.meshConfiguration(), options: [.resetSceneReconstruction])
+        }
+        lidarRuns += 1
+        let run = lidarRuns
         lidar.captureSession.run(configuration: RoomCaptureSession.Configuration())
+        startVideo(session: worldSession)
+        startupTimeout?.cancel()
+        startupTimeout = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled, let self, self.active, self.lidarRuns == run,
+                  self.lastProgressUpdate == -.infinity else { return }
+            self.prompt.text = "Attendo le immagini della fotocamera. Muovi lentamente l’iPhone verso una parete ben illuminata."
+        }
     }
 
     private func finishLiDAR() {
         guard active, let lidar else { return }
+        if let frame = worldSession.currentFrame { updateMesh(from: frame) }
         active = false
         processing = true
         stopVideoTimer()
@@ -663,20 +943,48 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard active, let frame = source.currentFrame,
               frame.timestamp > (firstVideoTimestamp ?? -.infinity) else { return }
         video?.append(frame)
+        if lidar != nil, frame.timestamp - lastProgressUpdate >= 1 {
+            updateMesh(from: frame)
+            lastProgressUpdate = frame.timestamp
+            let count = textureFrames.count
+            if meshAnchors.isEmpty {
+                prompt.text = "Ricerca superfici LiDAR · Fotogrammi colore: \(count). Inquadra pareti e arredi da più angolazioni."
+            } else {
+                prompt.text = "Mesh LiDAR attiva · Fotogrammi colore: \(count)."
+            }
+        }
+        if lidar != nil, frame.timestamp - textureTimestamp >= 0.75,
+           case .normal = frame.camera.trackingState,
+           let sample = SurveyTextureFrame(frame: frame, context: textureContext) {
+            textureTimestamp = frame.timestamp
+            if textureFrames.count == 42 {
+                textureFrames.remove(at: 1 + Int.random(in: 0..<41))
+            }
+            textureFrames.append(sample)
+        }
+    }
+
+    private func updateMesh(from frame: ARFrame) {
+        let captured = frame.anchors.compactMap { $0 as? ARMeshAnchor }
+        if !captured.isEmpty { meshAnchors = captured }
     }
 
     private func startVideo(session: ARSession) {
-        guard recordVideos else { return }
+        guard recordVideos || lidar != nil else { return }
         firstVideoTimestamp = session.currentFrame?.timestamp
-        video = LiDARVideoRecorder(folder: recordingFolder, orientation: view.window?.windowScene?.interfaceOrientation ?? .portrait)
+        if recordVideos {
+            video = LiDARVideoRecorder(folder: recordingFolder, orientation: view.window?.windowScene?.interfaceOrientation ?? .portrait)
+        }
         let timer = CADisplayLink(target: self, selector: #selector(recordVideoFrame))
         timer.preferredFramesPerSecond = 15
         timer.add(to: .main, forMode: .common)
         videoTimer = timer
-        recordingIndicator.isHidden = false
+        recordingIndicator.isHidden = !recordVideos
     }
 
     private func stopVideoTimer() {
+        startupTimeout?.cancel()
+        startupTimeout = nil
         recordingIndicator.isHidden = true
         videoTimer?.invalidate()
         videoTimer = nil
@@ -688,6 +996,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             reportCaptureError(error.localizedDescription)
             return false
         }
+        if active, let frame = worldSession.currentFrame { updateMesh(from: frame) }
         active = false
         processing = true
         stopVideoTimer()
@@ -698,7 +1007,19 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             do {
                 let room = try await RoomBuilder(options: [.beautifyObjects]).capturedRoom(from: roomDataForProcessing)
                 guard !self.completed else { return }
-                let draft = self.makeDraft(room)
+                let samples = self.textureFrames
+                self.textureFrames.removeAll(keepingCapacity: true)
+                var draft = self.makeDraft(room, samples: samples)
+                let anchors = self.meshAnchors
+                self.meshAnchors.removeAll(keepingCapacity: true)
+                if #available(iOS 17.0, *), var mesh = SurveyMeshCapture.make(anchors: anchors, room: room, walls: draft.walls, frames: samples) {
+                    mesh.colorFrameCount = samples.count
+                    let step = max(1, (samples.count + 5) / 6)
+                    mesh.referenceFrames = stride(from: 0, to: samples.count, by: step).compactMap { index in
+                        UIImage(cgImage: samples[index].image).jpegData(compressionQuality: 0.65)
+                    }
+                    draft.meshes = [mesh]
+                }
                 guard draft.walls.count >= 3 else {
                     self.reportCaptureError("Non sono state rilevate abbastanza pareti. Riprendi il contorno e le aperture.")
                     return
@@ -718,8 +1039,16 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     func captureView(didPresent processedResult: CapturedRoom, error: Error?) {}
 
-    private func makeDraft(_ capture: CapturedRoom) -> SurveyDraft {
-        let walls = capture.walls.map(segment).filter { $0.length.isFinite && $0.length >= 0.09 }
+    private func makeDraft(_ capture: CapturedRoom, samples: [SurveyTextureFrame] = []) -> SurveyDraft {
+        var walls: [SurveyWall] = []
+        var wallHeights: [Int: Double] = [:]
+        for surface in capture.walls {
+            let wall = segment(surface)
+            guard wall.length.isFinite, wall.length >= 0.09 else { continue }
+            let height = Double(surface.dimensions.y)
+            if height.isFinite, height > 0 { wallHeights[walls.count] = height }
+            walls.append(wall)
+        }
         let floorLevels = capture.walls.map { Double($0.transform.columns.3.y - $0.dimensions.y / 2) }.filter(\.isFinite).sorted()
         let floor = floorLevels.isEmpty ? nil : floorLevels[floorLevels.count / 2]
         var typed: [SurveyOpening] = []
@@ -762,8 +1091,24 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             let measuredArea = capture.floors.reduce(0.0) { $0 + floorArea($1) }
             if measuredArea.isFinite, measuredArea > 0 { area = measuredArea }
         }
+        let objects: [SurveyFurniture] = capture.objects.compactMap { object in
+            guard var item = furniture(object) else { return nil }
+            if let floor {
+                let bottom = Double(object.transform.columns.3.y - object.dimensions.y / 2) - floor
+                if bottom.isFinite { item.baseM = max(0, bottom) }
+            }
+            let category = String(describing: object.category).prefix { $0 != "(" }
+            switch category {
+            case "sink": item.fixture = .basin
+            case "toilet": item.fixture = .wc
+            default: break
+            }
+            let photos = SurveyTextureFrame.faces(of: object, from: samples, context: textureContext)
+            if !photos.isEmpty { item.facePhotos = photos }
+            return item
+        }
         return SurveyDraft(walls: walls, openings: cuts, area: area, method: "roomplan-lidar",
-                           furniture: capture.objects.compactMap(furniture), specifiedOpenings: typed)
+                           furniture: objects, specifiedOpenings: typed, measuredWallHeights: wallHeights)
     }
 
     @available(iOS 17.0, *)
@@ -777,17 +1122,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     private func furniture(_ object: CapturedRoom.Object) -> SurveyFurniture? {
-        let halfX = object.dimensions.x / 2, halfZ = object.dimensions.z / 2
-        guard halfX.isFinite, halfZ.isFinite, halfX > 0.015, halfZ > 0.015 else { return nil }
-        let corners = [
-            SIMD4<Float>(-halfX, 0, -halfZ, 1), SIMD4<Float>(halfX, 0, -halfZ, 1),
-            SIMD4<Float>(halfX, 0, halfZ, 1), SIMD4<Float>(-halfX, 0, halfZ, 1)
-        ].map { object.transform * $0 }
-        let outline = corners.indices.map { index in
-            let a = corners[index], b = corners[(index + 1) % corners.count]
-            return SurveyWall(x1: Double(a.x), z1: Double(a.z), x2: Double(b.x), z2: Double(b.z))
-        }
-        guard outline.allSatisfy({ $0.length.isFinite }) else { return nil }
+        let center = object.transform.columns.3
+        let axis = object.transform.columns.0
         let category = String(describing: object.category).prefix { $0 != "(" }
         let names = [
             "storage": "Mobile", "refrigerator": "Frigorifero", "stove": "Piano cottura",
@@ -796,9 +1132,24 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             "table": "Tavolo", "sofa": "Divano", "chair": "Sedia", "fireplace": "Camino",
             "television": "Televisore", "stairs": "Scala"
         ]
-        let height = Double(object.dimensions.y)
-        return SurveyFurniture(id: UUID(), name: names[String(category)] ?? "Oggetto", roomIndex: 0,
-                               outline: outline, heightM: height.isFinite && height > 0 ? height : nil)
+        let group: SurveyObjectGroup
+        switch category {
+        case "sink", "toilet", "bathtub": group = .fixtures
+        case "refrigerator", "stove", "washerDryer", "oven", "dishwasher", "television": group = .appliances
+        case "storage", "bed", "table", "sofa", "chair": group = .furniture
+        default: group = .other
+        }
+        let confidence: String
+        switch object.confidence {
+        case .high: confidence = "Alta"
+        case .medium: confidence = "Media"
+        case .low: confidence = "Bassa"
+        @unknown default: confidence = "Non disponibile"
+        }
+        return SurveyObjectPlacement.make(id: object.identifier, name: names[String(category)] ?? "Oggetto", group: group,
+            confidence: confidence, roomIndex: 0, center: .init(x: Double(center.x), z: Double(center.z)),
+            width: Double(object.dimensions.x), depth: Double(object.dimensions.z),
+            angle: atan2(Double(axis.z), Double(axis.x)), height: Double(object.dimensions.y))
     }
 
     private func reportCaptureError(_ message: String) {
@@ -813,10 +1164,10 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private func refreshCaptureButton() {
         let finish = !recordVideos ? "Chiudi contorno" : "Chiudi contorno e termina ripresa"
-        let start = recordVideos ? "Inizia ripresa del locale" : "Inizia rilievo del locale"
+        let start = guided == nil ? "Avvia scansione LiDAR" : (recordVideos ? "Inizia ripresa del locale" : "Inizia rilievo del locale")
         let activeTitle = guided != nil ? finish : "Termina scansione"
         captureButton?.setTitle(active ? activeTitle : start, for: .normal)
-        captureButton?.isEnabled = started && !processing && !completed &&
+        captureButton?.isEnabled = started && (lidar != nil || guided != nil) && !processing && !completed &&
             AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
 
@@ -985,8 +1336,25 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             refreshCaptureButton()
             return
         }
-        let warning = recordVideos && video == nil ? "Il rilievo è disponibile. Il video del locale non è stato salvato." : nil
-        let dialog = UIAlertController(title: "Aggiungi locale alla pianta", message: warning, preferredStyle: .alert)
+        var details: [String] = []
+        if capture != nil {
+            details = SurveyObjectGroup.allCases.compactMap { group in
+                let count = room.furniture.filter { $0.category == group }.count
+                return count > 0 ? "\(group.title): \(count)" : nil
+            }
+            if details.isEmpty { details = ["RoomPlan non ha rilevato oggetti in questo locale."] }
+            if let mesh = room.meshes?.first {
+                details.append("Mesh LiDAR: \(mesh.triangleCount.formatted()) triangoli")
+                if let count = mesh.colorFrameCount { details.append("Fotogrammi colore: \(count)") }
+            } else {
+                details.append("Nessuna mesh LiDAR acquisita per questo locale.")
+            }
+        }
+        if recordVideos && video == nil {
+            details.append("Il video del locale non è stato salvato.")
+        }
+        let dialog = UIAlertController(title: "Aggiungi locale alla pianta",
+            message: details.isEmpty ? nil : details.joined(separator: "\n"), preferredStyle: .alert)
         dialog.addTextField { field in
             field.placeholder = "Nome di stanza o corridoio"
             field.text = self.scanned.isEmpty && !self.firstRoomName.isEmpty ? self.firstRoomName : "Locale \(self.scanned.count + 1)"
@@ -1071,16 +1439,31 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             wall.transformed(originX: origin.x1, originZ: origin.z1)
         }
         var walls: [SurveyWall] = [], openings: [SurveyWall] = [], rooms: [SurveySpace] = []
+        var meshes: [SurveyMesh] = []
+        var wallHeights: [Int: Double] = [:]
         var objects: [SurveyFurniture] = [], typed: [SurveyOpening] = []
         for (index, item) in scanned.enumerated() {
             var draft = item.draft
             if let capture = item.capture, let adjusted = refined[capture.identifier] {
-                let revised = makeDraft(adjusted)
-                if revised.walls.count >= 3 { draft = revised }
+                var revised = makeDraft(adjusted)
+                if revised.walls.count >= 3 {
+                    for index in revised.furniture.indices {
+                        let id = revised.furniture[index].id
+                        revised.furniture[index].facePhotos = draft.furniture.first { $0.id == id }?.facePhotos
+                    }
+                    revised.meshes = draft.meshes
+                    draft = revised
+                }
             }
             rooms.append(SurveySpace(name: item.name, wallStart: walls.count, wallCount: draft.walls.count,
                 method: draft.method, areaM2: draft.area, openingStart: openings.count, openingCount: draft.openings.count))
+            for original in draft.meshes ?? [] {
+                var mesh = original.transformed(from: (origin.x1, Double(planFloorY ?? 0), origin.z1))
+                mesh.roomIndex = index
+                meshes.append(mesh)
+            }
             let wallOffset = walls.count
+            for (wall, height) in draft.measuredWallHeights ?? [:] { wallHeights[wall + wallOffset] = height }
             typed += draft.specifiedOpenings.map { aperture in
                 var shifted = aperture
                 shifted.wallIndex += wallOffset
@@ -1102,7 +1485,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         return SurveyDraft(walls: walls, openings: openings, area: area,
             method: lidar == nil ? "arkit-house" : "roomplan-lidar-house", rooms: rooms, furniture: objects,
             merged: merged?.transformed(originX: origin.x1, originZ: origin.z1),
-            specifiedOpenings: typed, videos: clips, temporaryVideoFolder: clips.isEmpty ? nil : recordingFolder)
+            specifiedOpenings: typed, measuredWallHeights: wallHeights, meshes: meshes.isEmpty ? nil : meshes, videos: clips, temporaryVideoFolder: clips.isEmpty ? nil : recordingFolder)
     }
 
     private func finish(_ result: Result<SurveyDraft, Error>) {
@@ -1197,5 +1580,344 @@ private final class LiveSurveyMap: UIView {
             UIBezierPath(ovalIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)).fill()
         }
         accessibilityValue = "\(points.count) angoli segnati"
+    }
+}
+
+private struct SurveyTextureFrame {
+    let image: CGImage
+    let worldToCamera: simd_float4x4
+    let position: SIMD3<Float>
+    let intrinsics: simd_float3x3
+    let sensorSize: CGSize
+
+    init?(frame: ARFrame, context: CIContext) {
+        let camera = frame.camera
+        let source = CIImage(cvPixelBuffer: frame.capturedImage)
+        guard source.extent.width > 0, camera.imageResolution.width > 0, camera.imageResolution.height > 0 else { return nil }
+        let scale = min(1, 768 / source.extent.width)
+        let reduced = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let image = context.createCGImage(reduced, from: reduced.extent.integral) else { return nil }
+        self.image = image
+        worldToCamera = camera.transform.inverse
+        let t = camera.transform.columns.3
+        position = SIMD3(t.x, t.y, t.z)
+        intrinsics = camera.intrinsics
+        sensorSize = camera.imageResolution
+    }
+
+    fileprivate func point(_ world: SIMD3<Float>) -> CGPoint? {
+        let local = worldToCamera * SIMD4(world.x, world.y, world.z, 1)
+        let depth = -local.z
+        guard depth > 0.08 else { return nil }
+        let x = CGFloat(intrinsics.columns.0.x * local.x / depth + intrinsics.columns.2.x)
+        let y = CGFloat(intrinsics.columns.2.y - intrinsics.columns.1.y * local.y / depth)
+        let pixel = CGPoint(x: x * CGFloat(image.width) / sensorSize.width,
+                            y: CGFloat(image.height) - y * CGFloat(image.height) / sensorSize.height)
+        guard pixel.x.isFinite, pixel.y.isFinite,
+              pixel.x > 2, pixel.x < CGFloat(image.width) - 2,
+              pixel.y > 2, pixel.y < CGFloat(image.height) - 2 else { return nil }
+        return pixel
+    }
+
+    static func faces(of object: CapturedRoom.Object, from samples: [SurveyTextureFrame], context: CIContext) -> [String: Data] {
+        guard !samples.isEmpty, object.dimensions.x > 0.05, object.dimensions.y > 0.05,
+              object.dimensions.z > 0.05 else { return [:] }
+        let x = object.dimensions.x / 2, y = object.dimensions.y / 2, z = object.dimensions.z / 2
+        // Each face's quad is ordered top left, top right, bottom right, bottom left as seen from outside.
+        let faces: [(String, SIMD3<Float>, [SIMD3<Float>])] = [
+            ("front", SIMD3(0, 0, 1), [SIMD3(-x, y, z), SIMD3(x, y, z), SIMD3(x, -y, z), SIMD3(-x, -y, z)]),
+            ("right", SIMD3(1, 0, 0), [SIMD3(x, y, z), SIMD3(x, y, -z), SIMD3(x, -y, -z), SIMD3(x, -y, z)]),
+            ("back", SIMD3(0, 0, -1), [SIMD3(x, y, -z), SIMD3(-x, y, -z), SIMD3(-x, -y, -z), SIMD3(x, -y, -z)]),
+            ("left", SIMD3(-1, 0, 0), [SIMD3(-x, y, -z), SIMD3(-x, y, z), SIMD3(-x, -y, z), SIMD3(-x, -y, -z)]),
+            ("top", SIMD3(0, 1, 0), [SIMD3(-x, y, -z), SIMD3(x, y, -z), SIMD3(x, y, z), SIMD3(-x, y, z)])
+        ]
+        func world(_ vector: SIMD3<Float>, w: Float) -> SIMD3<Float> {
+            let value = object.transform * SIMD4(vector.x, vector.y, vector.z, w)
+            return SIMD3(value.x, value.y, value.z)
+        }
+        var result: [String: Data] = [:]
+        for (name, normal, vertices) in faces {
+            let quad = vertices.map { world($0, w: 1) }
+            let center = quad.reduce(SIMD3<Float>.zero, +) / 4
+            let direction = simd_normalize(world(normal, w: 0))
+            var best: (frame: SurveyTextureFrame, corners: [CGPoint], score: CGFloat)?
+            for sample in samples {
+                let view = sample.position - center
+                let distance = simd_length(view)
+                guard distance > 0.15, distance < 5 else { continue }
+                let facing = simd_dot(view / distance, direction)
+                guard facing > 0.57 else { continue }
+                let corners = quad.compactMap(sample.point)
+                guard corners.count == 4 else { continue }
+                let area = abs(corners.indices.reduce(CGFloat.zero) { sum, i in
+                    let a = corners[i], b = corners[(i + 1) % 4]
+                    return sum + a.x * b.y - b.x * a.y
+                }) / 2
+                guard area > 600 else { continue }
+                let score = area * CGFloat(facing * facing)
+                if best.map({ score > $0.score }) ?? true { best = (sample, corners, score) }
+            }
+            guard let best else { continue }
+            let source = CIImage(cgImage: best.frame.image)
+            let points = best.corners.map { CIVector(cgPoint: $0) }
+            let crop = source.applyingFilter("CIPerspectiveCorrection", parameters: [
+                "inputTopLeft": points[0], "inputTopRight": points[1],
+                "inputBottomRight": points[2], "inputBottomLeft": points[3]
+            ])
+            let extent = crop.extent
+            guard !extent.isInfinite, !extent.isEmpty, extent.width > 1, extent.height > 1 else { continue }
+            let scale = min(1, 400 / max(extent.width, extent.height))
+            let small = crop.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            guard let output = context.createCGImage(small, from: small.extent.integral),
+                  let jpeg = UIImage(cgImage: output).jpegData(compressionQuality: 0.70) else { continue }
+            result[name] = jpeg
+        }
+        return result
+    }
+}
+
+@available(iOS 17.0, *)
+private enum SurveyMeshCapture {
+    private struct Group: Hashable {
+        let surface: SurveyMesh.Surface
+        let objectID: UUID?
+    }
+
+    private struct ObjectBounds {
+        let id: UUID
+        let inverse: simd_float4x4
+        let half: SIMD3<Float>
+
+        func distance(to point: SIMD3<Float>) -> Float? {
+            let p = inverse * SIMD4(point.x, point.y, point.z, 1)
+            guard abs(p.x) <= half.x, abs(p.y) <= half.y, abs(p.z) <= half.z else { return nil }
+            return simd_length_squared(SIMD3(p.x, p.y, p.z))
+        }
+    }
+
+    private struct Buffer {
+        var vertices: [Float] = []
+        var normals: [Float] = []
+        var colors: [Float] = []
+        var indices: [UInt32] = []
+        var remap: [Int: UInt32] = [:]
+
+        mutating func append(_ sourceIndex: Int, position: SIMD3<Float>, normal: SIMD3<Float>,
+                             photos: [MeshPhoto], surface: SurveyMesh.Surface) {
+            if let index = remap[sourceIndex] {
+                indices.append(index)
+                return
+            }
+            let index = UInt32(vertices.count / 3)
+            remap[sourceIndex] = index
+            vertices += [position.x, position.y, position.z]
+            normals += [normal.x, normal.y, normal.z]
+            let color = MeshPhoto.color(at: position, normal: normal, photos: photos)
+                ?? (surface == .furniture ? SIMD3<Float>(0.60, 0.57, 0.52) : SIMD3<Float>(0.76, 0.75, 0.72))
+            colors += [color.x, color.y, color.z, 1]
+            indices.append(index)
+        }
+    }
+
+    static func make(anchors: [ARMeshAnchor], room: CapturedRoom,
+                     walls: [SurveyWall], frames: [SurveyTextureFrame]) -> SurveyMesh? {
+        guard !anchors.isEmpty, let region = SurveyMeshRegion(room: room, walls: walls) else { return nil }
+        let objects = room.objects.map {
+            ObjectBounds(id: $0.identifier, inverse: $0.transform.inverse,
+                         half: $0.dimensions / 2 + SIMD3<Float>(repeating: 0.10))
+        }
+        let skip = max(1, (frames.count + 15) / 16)
+        let photos = stride(from: 0, to: frames.count, by: skip).compactMap { MeshPhoto(frames[$0]) }
+        let limit = 120_000
+        let faces = anchors.reduce(0) { $0 + $1.geometry.faces.count }
+        let step = max(1, (faces + limit - 1) / limit)
+        var parts: [SurveyMesh.Part] = []
+        for (anchorIndex, anchor) in anchors.enumerated() {
+            let geometry = anchor.geometry
+            guard geometry.faces.indexCountPerPrimitive == 3,
+                  geometry.faces.bytesPerIndex == 2 || geometry.faces.bytesPerIndex == 4,
+                  geometry.normals.count == geometry.vertices.count else { continue }
+            let faceBytes = geometry.faces.buffer.contents()
+            let indexStride = geometry.faces.bytesPerIndex
+            guard geometry.faces.count <= geometry.faces.buffer.length / (3 * indexStride) else { continue }
+            func index(_ offset: Int) -> Int {
+                let address = faceBytes.advanced(by: offset * indexStride)
+                return indexStride == 2 ? Int(address.loadUnaligned(as: UInt16.self))
+                    : Int(address.loadUnaligned(as: UInt32.self))
+            }
+            var grouped: [Group: Buffer] = [:]
+            let start = anchorIndex % step
+            guard start < geometry.faces.count else { continue }
+            for face in stride(from: start, to: geometry.faces.count, by: step) {
+                let ids = [index(face * 3), index(face * 3 + 1), index(face * 3 + 2)]
+                let points = ids.compactMap { vector(at: $0, in: geometry.vertices, transform: anchor.transform, w: 1) }
+                guard points.count == 3, region.contains((points[0] + points[1] + points[2]) / 3) else { continue }
+                let cross = simd_cross(points[1] - points[0], points[2] - points[0])
+                guard simd_length_squared(cross) > 0.00000001 else { continue }
+                let normal = simd_normalize(cross)
+                let midpoint = (points[0] + points[1] + points[2]) / 3
+                let kind = group(classification(of: face, in: geometry), point: midpoint, normal: normal,
+                                 region: region, objects: objects)
+                for i in 0..<3 {
+                    let measured = vector(at: ids[i], in: geometry.normals, transform: anchor.transform, w: 0)
+                    let direction = measured.flatMap { simd_length_squared($0) > 0.01 ? simd_normalize($0) : nil } ?? normal
+                    grouped[kind, default: Buffer()].append(ids[i], position: points[i], normal: direction,
+                                                           photos: photos, surface: kind.surface)
+                }
+            }
+            parts += grouped.map { key, value in
+                SurveyMesh.Part(surface: key.surface, objectID: key.objectID, vertices: value.vertices,
+                                normals: value.normals, colors: value.colors, indices: value.indices)
+            }
+        }
+        return parts.isEmpty ? nil : SurveyMesh(roomIndex: 0, parts: parts)
+    }
+
+    private static func vector(at index: Int, in source: ARGeometrySource, transform: simd_float4x4,
+                               w: Float) -> SIMD3<Float>? {
+        guard index >= 0, index < source.count, source.stride >= 12 else { return nil }
+        let offset = source.offset + source.stride * index
+        guard offset >= 0, offset <= source.buffer.length - 12 else { return nil }
+        let data = source.buffer.contents().advanced(by: offset)
+        let point = transform * SIMD4(data.loadUnaligned(as: Float.self),
+                                       data.loadUnaligned(fromByteOffset: 4, as: Float.self),
+                                       data.loadUnaligned(fromByteOffset: 8, as: Float.self), w)
+        guard point.x.isFinite, point.y.isFinite, point.z.isFinite else { return nil }
+        return SIMD3(point.x, point.y, point.z)
+    }
+
+    private static func classification(of face: Int, in geometry: ARMeshGeometry) -> ARMeshClassification {
+        guard let source = geometry.classification, face < source.count else { return .none }
+        let offset = source.offset + face * source.stride
+        guard offset >= 0, offset < source.buffer.length else { return .none }
+        let value = source.buffer.contents().load(fromByteOffset: offset, as: UInt8.self)
+        return ARMeshClassification(rawValue: Int(value)) ?? .none
+    }
+
+    private static func group(_ classification: ARMeshClassification, point: SIMD3<Float>, normal: SIMD3<Float>,
+                              region: SurveyMeshRegion, objects: [ObjectBounds]) -> Group {
+        switch classification {
+        case .ceiling: return Group(surface: .ceiling, objectID: nil)
+        case .wall, .floor, .door, .window: return Group(surface: .shell, objectID: nil)
+        default: break
+        }
+        if abs(normal.y) > 0.65 {
+            if point.y > region.top - 0.11 { return Group(surface: .ceiling, objectID: nil) }
+            if point.y < region.floor + 0.055 { return Group(surface: .shell, objectID: nil) }
+        }
+        var best: (UUID, Float)?
+        for object in objects {
+            if let distance = object.distance(to: point), best.map({ distance < $0.1 }) ?? true {
+                best = (object.id, distance)
+            }
+        }
+        if best != nil || classification == .seat || classification == .table {
+            return Group(surface: .furniture, objectID: best?.0)
+        }
+        return Group(surface: .shell, objectID: nil)
+    }
+}
+
+@available(iOS 17.0, *)
+private struct SurveyMeshRegion {
+    let outline: [[SIMD2<Float>]]
+    let low: SIMD2<Float>
+    let high: SIMD2<Float>
+    let floor: Float
+    let top: Float
+
+    init?(room: CapturedRoom, walls: [SurveyWall]) {
+        let xs = walls.flatMap { [Float($0.x1), Float($0.x2)] }
+        let zs = walls.flatMap { [Float($0.z1), Float($0.z2)] }
+        let lower = room.walls.map { $0.transform.columns.3.y - $0.dimensions.y / 2 }.filter(\.isFinite).sorted()
+        let upper = room.walls.map { $0.transform.columns.3.y + $0.dimensions.y / 2 }.filter(\.isFinite).sorted()
+        guard let x0 = xs.min(), let x1 = xs.max(), let z0 = zs.min(), let z1 = zs.max(),
+              !lower.isEmpty, !upper.isEmpty else { return nil }
+        low = SIMD2(x0 - 0.20, z0 - 0.20)
+        high = SIMD2(x1 + 0.20, z1 + 0.20)
+        floor = lower[lower.count / 2]
+        top = upper[upper.count / 2]
+        outline = room.floors.map { surface in
+            surface.polygonCorners.map {
+                let p = surface.transform * SIMD4($0.x, $0.y, $0.z, 1)
+                return SIMD2(p.x, p.z)
+            }
+        }.filter { polygon in
+            guard polygon.count >= 3 else { return false }
+            let area = polygon.indices.reduce(Float.zero) { sum, i in
+                let a = polygon[i], b = polygon[(i + 1) % polygon.count]
+                return sum + a.x * b.y - b.x * a.y
+            }
+            return abs(area) > 0.1
+        }
+    }
+
+    func contains(_ point: SIMD3<Float>) -> Bool {
+        guard point.y >= floor - 0.20, point.y <= top + 0.25,
+              point.x >= low.x, point.x <= high.x, point.z >= low.y, point.z <= high.y else { return false }
+        if outline.isEmpty { return true }
+        let p = SIMD2(point.x, point.z)
+        return outline.contains { polygon in
+            var inside = false
+            for i in polygon.indices {
+                let a = polygon[i], b = polygon[(i + 1) % polygon.count]
+                let segment = b - a, size = simd_length_squared(segment)
+                if size > 0.0001 {
+                    let along = min(1, max(0, simd_dot(p - a, segment) / size))
+                    if simd_length_squared(p - (a + along * segment)) < 0.0324 { return true }
+                }
+                if (a.y > p.y) != (b.y > p.y),
+                   p.x < a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y) { inside.toggle() }
+            }
+            return inside
+        }
+    }
+}
+
+private struct MeshPhoto {
+    let frame: SurveyTextureFrame
+    let rgba: Data
+    let width: Int
+    let height: Int
+
+    init?(_ frame: SurveyTextureFrame) {
+        let w = frame.image.width, h = frame.image.height
+        var pixels = Data(count: w * h * 4)
+        let converted = pixels.withUnsafeMutableBytes { buffer -> Bool in
+            guard let address = buffer.baseAddress,
+                  let context = CGContext(data: address, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                                            | CGBitmapInfo.byteOrder32Big.rawValue) else { return false }
+            context.draw(frame.image, in: CGRect(x: 0, y: 0, width: CGFloat(w), height: CGFloat(h)))
+            return true
+        }
+        guard converted else { return nil }
+        self.frame = frame
+        rgba = pixels
+        width = w
+        height = h
+    }
+
+    static func color(at world: SIMD3<Float>, normal: SIMD3<Float>, photos: [MeshPhoto]) -> SIMD3<Float>? {
+        var best: (index: Int, pixel: CGPoint, score: Float)?
+        for i in photos.indices {
+            let photo = photos[i]
+            let ray = photo.frame.position - world
+            let distance = simd_length_squared(ray)
+            guard distance > 0.03, distance < 36, let pixel = photo.frame.point(world) else { continue }
+            let facing = abs(simd_dot(ray / sqrt(distance), normal))
+            guard facing > 0.30 else { continue }
+            let score = facing * facing / max(0.40, distance)
+            if best.map({ score > $0.score }) ?? true { best = (i, pixel, score) }
+        }
+        guard let best else { return nil }
+        let photo = photos[best.index]
+        let x = Int(best.pixel.x), y = photo.height - 1 - Int(best.pixel.y)
+        guard (0..<photo.width).contains(x), (0..<photo.height).contains(y) else { return nil }
+        let pixel = (y * photo.width + x) * 4
+        return photo.rgba.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+            SIMD3(Float(bytes[pixel]), Float(bytes[pixel + 1]), Float(bytes[pixel + 2])) / 255
+        }
     }
 }

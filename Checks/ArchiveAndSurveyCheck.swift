@@ -47,6 +47,17 @@ import Foundation
         let first = SurveyRecord(version: 1, id: "a", projectId: "rekit-qa", name: "P0",
             walls: [wall], openings: [symbol.cut], areaM2: 10, method: "test", calibration: nil, rooms: [room],
             specifiedOpenings: [opening])
+        let draftOpening = SurveyOpening(wallIndex: 0, kind: .french, offset: 1, width: 2, sill: 0.10, leaves: 5)
+        precondition(draftOpening.level == 0 && draftOpening.leafCount == 5)
+        precondition(draftOpening.symbol(in: [wall])?.geometry.count == 67)
+        precondition(SurveyRecord.meters(" 0,95 ") == 0.95 && SurveyRecord.meters("nan") == nil)
+        let legacy = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(first))
+        precondition(legacy.wallPhotos == nil && legacy.wallHeight(0) == nil)
+        var photographed = first
+        photographed.wallPhotos = [0: Data([1, 2, 3])]
+        photographed.measuredWallHeights = [0: 2.74]
+        let combined = first.appending(photographed, includeVideos: false)
+        precondition(combined.wallPhotos?[1] == Data([1, 2, 3]) && combined.wallHeight(1) == 2.74)
         let second = first.appending(first, includeVideos: false)
         precondition(second.rooms?.last?.wallStart == 1 && second.areaM2 == 20)
         precondition(second.specifiedOpenings?.last?.wallIndex == 1)
@@ -76,6 +87,49 @@ import Foundation
         movedOpening.wallIndex = 1
         precondition(movedOpening.symbol(in: [scannedWall, shiftedWall])?.cut.x1 == 2)
         precondition(movedOpening.symbol(in: [scannedWall, shiftedWall])?.cut.z1 == 0.4)
+        let furniture = SurveyObjectPlacement.make(name: "Divano", group: .furniture, confidence: "Alta",
+            roomIndex: 0, center: .init(x: 2, z: 3), width: 2, depth: 1, angle: .pi / 2, height: 0.8)!
+        let sink = SurveyObjectPlacement.make(name: "Lavabo", group: .fixtures,
+            roomIndex: 0, center: .init(x: 1, z: 1), width: 0.6, depth: 0.4, angle: 0, height: 0.8)!
+        precondition(abs(furniture.outline[0].x1 - 2.5) < 0.0001)
+        precondition(abs(furniture.outline[0].z1 - 2) < 0.0001)
+        var withFurniture = first
+        withFurniture.furniture = [furniture, sink]
+        withFurniture.excludedFurniture = [sink.id]
+        let loadedFurniture = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(withFurniture))
+        let visible = try loadedFurniture.drawing(room: nil, excluding: loadedFurniture.excludedFurniture ?? [])
+        precondition(visible.furniture.map(\.id) == [furniture.id] && visible.dxf().contains("ARREDI"))
+        precondition(visible.furniture.first?.confidence == "Alta" && visible.furniture.first?.category == .furniture)
+        let allObjects = try loadedFurniture.drawing(room: nil, excluding: [])
+        precondition(allObjects.dxf().contains("8\nSANITARI\n") && allObjects.dxf().contains("8\nARREDI\n"))
+        precondition(!allObjects.dxf(includeObjects: false).contains("8\nSANITARI\n"))
+        let revitFile = try SurveyRevitPackage.write(allObjects, planId: UUID().uuidString, room: nil)
+        let revit = try JSONDecoder().decode(SurveyRevitPackage.self, from: unzip(revitFile, "ReKit-Revit.json"))
+        precondition(revit.objects.map(\.category) == ["Furniture", "PlumbingFixtures"])
+        precondition(abs(revit.objects[0].rotation + .pi / 2) < 0.001)
+        let part = SurveyMesh.Part(surface: .furniture, objectID: furniture.id,
+            vertices: [0, 0, 0, 1, 0, 0, 0, 0, 1], normals: [0, 1, 0, 0, 1, 0, 0, 1, 0],
+            colors: [1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1], indices: [0, 1, 2])
+        let sampleMesh = SurveyMesh(roomIndex: 0, parts: [part])
+        let movedMesh = sampleMesh.transformed(scale: 2, to: (3, 0, 0))
+        precondition(SurveyMesh.Part.floats(movedMesh.parts[0].vertices)[3] == 5)
+        let ply = try SurveyMesh.ply([part])
+        let ending = Data("end_header\n".utf8)
+        let headerEnd = ply.range(of: ending)!.upperBound
+        precondition(ply.count - headerEnd == 3 * 15 + 13)
+        precondition(Array(ply[(headerEnd + 12)..<(headerEnd + 15)]) == [255, 0, 0])
+        let svg = try visible.svg()
+        precondition(svg.contains("<svg") && svg.contains("<line"))
+        let csv = visible.measurementsCSV(rooms: [room], total: 10)
+        precondition(csv.contains("Divano") && !csv.contains("Lavabo"))
+        let line = SurveyEstimateItem(description: "Imbiancatura", unit: "m²", quantity: Decimal(string: "2.5")!,
+                                      unitPrice: Decimal(string: "1.25")!)
+        precondition(line.subtotal == Decimal(string: "3.13"))
+        precondition(SurveyDrawing.estimateCSV([line]).contains("\"3.13\""))
+        let cube = SurveyModelBox(width: 1, height: 1, depth: 1, x: 0, y: 0.5, z: 0, angle: 0, label: "Parete")
+        let mesh = SurveyDrawing.obj([cube, cube])
+        precondition(mesh.split(separator: "\n").filter { $0.hasPrefix("v ") }.count == 16)
+        precondition(mesh.contains("o Parete_2") && mesh.contains("f 9 10 11 12"))
         let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
         let aligned = SurveySketch.snappedOffset(moving: [left], fixed: [left],
             offset: .init(x: 0.2, z: 0.28), spacing: 0.15)
