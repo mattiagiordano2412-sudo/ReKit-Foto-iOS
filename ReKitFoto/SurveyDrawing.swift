@@ -134,6 +134,7 @@ struct SurveyRecord: Codable, Identifiable {
     var videos: [SurveyClip]?
     var specifiedOpenings: [SurveyOpening]?
     var isDraft: Bool?
+    var includedSources: Set<String>?
 
     func drawing(room index: Int?, excluding: Set<UUID>) throws -> SurveyDrawing {
         let visible = (furniture ?? []).filter { !excluding.contains($0.id) }
@@ -163,6 +164,7 @@ struct SurveyRecord: Codable, Identifiable {
 
     func appending(_ source: SurveyRecord, includeVideos: Bool) -> SurveyRecord {
         var result = self
+        result.includedSources = (includedSources ?? []).union([source.id]).union(source.includedSources ?? [])
         let wallShift = walls.count
         let roomShift = rooms?.count ?? 0
         let openingShift = openings.count
@@ -267,6 +269,75 @@ struct SurveyDrawing {
         pair(0, "ENDSEC"); pair(0, "EOF")
         return entries.joined(separator: "\n") + "\n"
     }
+}
+
+enum SurveyOpeningKind: String, Codable, CaseIterable, Identifiable {
+    case door = "Porta", window = "Finestra", sliding = "Porta scorrevole", french = "Portafinestra"
+    var id: Self { self }
+    var glazed: Bool { self == .window || self == .french }
+    var layer: String {
+        switch self {
+        case .door: return "PORTE"
+        case .window: return "FINESTRE"
+        case .sliding: return "PORTE_SCORREVOLI"
+        case .french: return "PORTE_FINESTRE"
+        }
+    }
+}
+
+struct SurveyOpening: Codable, Identifiable {
+    var id = UUID()
+    var wallIndex: Int
+    var kind = SurveyOpeningKind.door
+    var offset = 0.0
+    var width = 0.8
+    var height = 2.1
+    var sill = 0.0
+    var reverseHinge = false
+    var reverseSwing = false
+    var leaves = 1
+
+    func symbol(in walls: [SurveyWall]) -> SurveyOpeningSymbol? {
+        guard walls.indices.contains(wallIndex), walls[wallIndex].length > 0.001 else { return nil }
+        let wall = walls[wallIndex], length = wall.length
+        guard (offset + width) <= length + 0.0001 else { return nil }
+        let ux = (wall.x2 - wall.x1) / length, uz = (wall.z2 - wall.z1) / length
+        func point(_ along: Double, _ across: Double) -> (Double, Double) {
+            (wall.x1 + along * ux - across * uz, wall.z1 + along * uz + across * ux)
+        }
+        func line(_ a: (Double, Double), _ b: (Double, Double)) -> SurveyWall {
+            .init(x1: a.0, z1: a.1, x2: b.0, z2: b.1)
+        }
+        let start = offset, end = offset + width
+        let cut = line(point(start, 0), point(end, 0))
+        var geometry = [line(point(start, -0.05), point(start, 0.05)), line(point(end, -0.05), point(end, 0.05))]
+        if kind == .window {
+            geometry += [-0.04, 0, 0.04].map { line(point(start, $0), point(end, $0)) }
+        } else if kind == .sliding {
+            geometry += [line(point(start, 0.035), point(start + width * 0.6, 0.035)),
+                         line(point(start + width * 0.4, -0.035), point(end, -0.035))]
+        } else {
+            let hinges: [(hinge: Double, direction: Double, radius: Double)] = leaves == 2
+                ? [(start, 1, width / 2), (end, -1, width / 2)]
+                : [(reverseHinge ? end : start, reverseHinge ? -1 : 1, width)]
+            let side = reverseSwing ? -1.0 : 1.0
+            for (hinge, direction, radius) in hinges {
+                geometry.append(line(point(hinge, 0), point(hinge, side * radius)))
+                let arc = (0...12).map { step in
+                    let angle = Double(step) * .pi / 24
+                    return point(hinge + direction * radius * cos(angle), side * radius * sin(angle))
+                }
+                geometry += zip(arc, arc.dropFirst()).map { line($0.0, $0.1) }
+            }
+        }
+        return SurveyOpeningSymbol(cut: cut, geometry: geometry, layer: kind.layer)
+    }
+}
+
+struct SurveyOpeningSymbol {
+    let cut: SurveyWall
+    let geometry: [SurveyWall]
+    let layer: String
 }
 
 struct SurveyError: LocalizedError {

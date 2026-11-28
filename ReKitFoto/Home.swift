@@ -529,6 +529,9 @@ private struct PhotoSelectionScreen: View {
     var remove: ((Set<String>) throws -> Void)? = nil
     @State private var selected: Set<String> = []
     @State private var preview: Capture?
+    @State private var stage = "Tutte le fasi"
+    private var visible: [Capture] { photos.filter { stage == "Tutte le fasi" || $0.stage == stage } }
+    private var allVisibleSelected: Bool { visible.allSatisfy { selected.contains($0.id) } }
     @State private var confirm = false
     @State private var error = ""
 
@@ -539,7 +542,12 @@ private struct PhotoSelectionScreen: View {
                     Text(includesVoice ? "Puoi esportare le note vocali di questo cantiere." : "Nessuna foto archiviata.")
                         .foregroundStyle(.secondary)
                 }
-                ForEach(photos) { photo in
+                if !photos.isEmpty {
+                    Picker("Fase", selection: $stage) {
+                        ForEach(["Tutte le fasi", "Prima", "Durante", "Dopo"], id: \.self) { Text($0).tag($0) }
+                    }
+                }
+                ForEach(visible) { photo in
                     HStack(spacing: 12) {
                         Button {
                             if !selected.insert(photo.id).inserted { selected.remove(photo.id) }
@@ -565,15 +573,17 @@ private struct PhotoSelectionScreen: View {
                         }.buttonStyle(.plain)
                     }
                 }
+                if exportMode && selected.count > 30 { Text("Seleziona al massimo 30 foto.").foregroundStyle(.secondary) }
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle(exportMode ? "Foto da esportare" : "Foto archiviate")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Chiudi", action: close) }
                 ToolbarItem(placement: .primaryAction) {
-                    Button(selected.count == photos.count ? "Deseleziona" : "Seleziona tutte") {
-                        selected = selected.count == photos.count ? [] : Set(photos.map(\.id))
-                    }.disabled(photos.isEmpty)
+                    Button(allVisibleSelected ? "Deseleziona" : "Seleziona tutte") {
+                        let ids = Set(visible.map(\.id))
+                        if allVisibleSelected { selected.subtract(ids) } else { selected.formUnion(ids) }
+                    }.disabled(visible.isEmpty)
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -583,10 +593,10 @@ private struct PhotoSelectionScreen: View {
                     }
                     Spacer()
                     Button(exportMode ? "Esporta" : "Invia selezionate") { send(selected) }
-                        .buttonStyle(.borderedProminent).disabled(selected.isEmpty && !includesVoice)
+                        .buttonStyle(.borderedProminent).disabled(selected.isEmpty && !includesVoice || (exportMode && selected.count > 30))
                 }.padding().background(.regularMaterial)
             }
-            .onAppear { if exportMode { selected = Set(photos.map(\.id)) } }
+            .onAppear { if exportMode { selected = Set(photos.prefix(30).map(\.id)) } }
             .confirmationDialog("Eliminare le foto selezionate?", isPresented: $confirm, titleVisibility: .visible) {
                 Button("Elimina", role: .destructive) {
                     do {

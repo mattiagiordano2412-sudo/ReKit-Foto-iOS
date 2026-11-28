@@ -27,6 +27,12 @@ struct SurveyDetail: View {
         _excluded = State(initialValue: record.excludedFurniture ?? [])
     }
 
+    private var availablePlans: [SurveyRecord] {
+        otherPlans.filter { candidate in
+            !(record.includedSources ?? []).contains(candidate.id)
+                && !(candidate.includedSources ?? []).contains(record.id)
+        }
+    }
     private var roomIndex: Int? { room < 0 ? nil : room }
     private var drawing: SurveyDrawing? { try? record.drawing(room: roomIndex, excluding: excluded) }
     private var bookmarkKey: String { "revitSurveyFolder." + record.projectId }
@@ -56,7 +62,7 @@ struct SurveyDetail: View {
             if saveEdits != nil {
                 Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }
                 if let onScan { Button("Rileva un nuovo locale") { onScan(record) } }
-                if !otherPlans.isEmpty { Button("Aggiungi da un’altra bozza o rilievo") { choosePlan = true } }
+                if !availablePlans.isEmpty { Button("Aggiungi da un’altra bozza o rilievo") { choosePlan = true } }
                 if record.isDraft == true {
                     Button("Salva come rilievo") {
                         var updated = record
@@ -102,7 +108,7 @@ struct SurveyDetail: View {
         }
         .navigationTitle(record.name)
         .confirmationDialog("Aggiungi locali dal rilievo", isPresented: $choosePlan, titleVisibility: .visible) {
-            ForEach(otherPlans) { other in
+            ForEach(availablePlans) { other in
                 Button(other.name) { saveRecord(record.appending(other, includeVideos: false)) }
             }
         }
@@ -112,6 +118,7 @@ struct SurveyDetail: View {
                 SurveyPlanEditor(initial: record) { updated in
                     try saveEdits?(updated)
                     record = updated
+                    excluded = updated.excludedFurniture ?? []
                     sheet = nil
                 }
             case .video(let file): SurveyVideoView(file: file) { sheet = nil }
@@ -134,7 +141,7 @@ struct SurveyDetail: View {
     }
 
     private func saveRecord(_ updated: SurveyRecord) {
-        do { try saveEdits?(updated); record = updated }
+        do { try saveEdits?(updated); record = updated; excluded = updated.excludedFurniture ?? [] }
         catch { problem = error.localizedDescription }
     }
 

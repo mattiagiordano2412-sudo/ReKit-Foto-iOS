@@ -1,0 +1,71 @@
+import Foundation
+
+@main enum ArchiveAndSurveyCheck {
+    static func main() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let catalog = root.appendingPathComponent("catalogue.json")
+        try Data("""
+          {"version":1,"projectId":"rekit-qa","projectName":"Cantiere","rooms":[],"works":[]}
+          """.utf8).write(to: catalog)
+        let archive = PhotoArchive(root: root.appendingPathComponent("app"))
+        let project = try archive.importCatalog(from: catalog)
+        let id = UUID().uuidString
+        let capture = Capture(id: id, projectId: project.id, capturedAt: "2026-11-28T15:00:00Z",
+            roomId: "a", room: "Bagno", roomLevel: "P0", stage: "Durante", note: "Prima parete",
+            workId: "", workGroup: "", workNumber: "", workCode: "", work: "", image: "images/\(id).jpg",
+            constructionPhase: "Demolizione")
+        try archive.add(capture, jpeg: Data(repeating: 1, count: 128))
+        let audioContext = Capture(id: UUID().uuidString, projectId: project.id, capturedAt: capture.capturedAt,
+            roomId: capture.roomId, room: capture.room, roomLevel: capture.roomLevel, stage: capture.stage,
+            note: "", workId: "", workGroup: "", workNumber: "", workCode: "", work: "", image: "")
+        var voice = VoiceCapture(from: audioContext)
+        voice.title = "Parete sud"
+        try archive.prepareVoiceFolder()
+        try Data(repeating: 2, count: 200).write(to: archive.voiceURL(voice))
+        try archive.saveVoice(voice)
+        let pack = try archive.bundle(project: project, selection: [id])
+        let manifest = try unzip(pack, "manifest.json")
+        let data = try JSONSerialization.jsonObject(with: manifest) as? [String: Any]
+        let photos = data?["photos"] as? [[String: Any]]
+        let voices = data?["voiceNotes"] as? [[String: Any]]
+        precondition(data?["version"] as? Int == 2)
+        precondition(photos?.first?["constructionPhase"] as? String == "Demolizione")
+        precondition(voices?.first?["title"] as? String == "Parete sud")
+        let audio = try unzip(pack, voice.file)
+        precondition(audio.count == 200)
+        try archive.deletePhotos(projectId: project.id, selection: [id])
+        precondition(archive.captures().isEmpty)
+        precondition(archive.voiceNotes(project.id).count == 1)
+
+        let wall = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
+        let opening = SurveyOpening(wallIndex: 0, kind: .french, offset: 1, width: 2, leaves: 2)
+        guard let symbol = opening.symbol(in: [wall]) else { fatalError("Missing opening symbol") }
+        precondition(wall.cut(at: [symbol.cut]).map(\.length) == [1, 1])
+        let room = SurveySpace(name: "Camera", wallStart: 0, wallCount: 1, method: "test", areaM2: 10)
+        let first = SurveyRecord(version: 1, id: "a", projectId: "rekit-qa", name: "P0",
+            walls: [wall], openings: [symbol.cut], areaM2: 10, method: "test", calibration: nil, rooms: [room],
+            specifiedOpenings: [opening])
+        let second = first.appending(first, includeVideos: false)
+        precondition(second.rooms?.last?.wallStart == 1 && second.areaM2 == 20)
+        precondition(second.specifiedOpenings?.last?.wallIndex == 1)
+        let reloaded = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(second))
+        let plan = try reloaded.drawing(room: 1, excluding: [])
+        precondition(plan.symbols.count == 1 && plan.dxf().contains("PORTE_FINESTRE"))
+        print("Photo archive, Revit manifest, openings and multiroom DXF passed")
+    }
+
+    private static func unzip(_ file: URL, _ entry: String) throws -> Data {
+        let task = Process()
+        let output = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        task.arguments = ["-p", file.path, entry]
+        task.standardOutput = output
+        try task.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        task.waitUntilExit()
+        precondition(task.terminationStatus == 0)
+        return data
+    }
+}

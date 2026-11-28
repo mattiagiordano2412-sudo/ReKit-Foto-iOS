@@ -1,80 +1,14 @@
 import SwiftUI
 
-enum SurveyOpeningKind: String, Codable, CaseIterable, Identifiable {
-    case door = "Porta", window = "Finestra", sliding = "Porta scorrevole", french = "Portafinestra"
-    var id: Self { self }
-    var glazed: Bool { self == .window || self == .french }
-    var layer: String {
-        switch self {
-        case .door: return "PORTE"
-        case .window: return "FINESTRE"
-        case .sliding: return "PORTE_SCORREVOLI"
-        case .french: return "PORTE_FINESTRE"
-        }
-    }
-}
-
-struct SurveyOpening: Codable, Identifiable {
-    var id = UUID()
-    var wallIndex: Int
-    var kind = SurveyOpeningKind.door
-    var offset = 0.0
-    var width = 0.8
-    var height = 2.1
-    var sill = 0.0
-    var reverseHinge = false
-    var reverseSwing = false
-    var leaves = 1
-
-    func symbol(in walls: [SurveyWall]) -> SurveyOpeningSymbol? {
-        guard walls.indices.contains(wallIndex), walls[wallIndex].length > 0.001 else { return nil }
-        let wall = walls[wallIndex], length = wall.length
-        guard (offset + width) <= length + 0.0001 else { return nil }
-        let ux = (wall.x2 - wall.x1) / length, uz = (wall.z2 - wall.z1) / length
-        func point(_ along: Double, _ across: Double) -> (Double, Double) {
-            (wall.x1 + along * ux - across * uz, wall.z1 + along * uz + across * ux)
-        }
-        func line(_ a: (Double, Double), _ b: (Double, Double)) -> SurveyWall {
-            .init(x1: a.0, z1: a.1, x2: b.0, z2: b.1)
-        }
-        let start = offset, end = offset + width
-        let cut = line(point(start, 0), point(end, 0))
-        var geometry = [line(point(start, -0.05), point(start, 0.05)), line(point(end, -0.05), point(end, 0.05))]
-        if kind == .window {
-            geometry += [-0.04, 0, 0.04].map { line(point(start, $0), point(end, $0)) }
-        } else if kind == .sliding {
-            geometry += [line(point(start, 0.035), point(start + width * 0.6, 0.035)),
-                         line(point(start + width * 0.4, -0.035), point(end, -0.035))]
-        } else {
-            let hinges: [(hinge: Double, direction: Double, radius: Double)] = leaves == 2
-                ? [(start, 1, width / 2), (end, -1, width / 2)]
-                : [(reverseHinge ? end : start, reverseHinge ? -1 : 1, width)]
-            let side = reverseSwing ? -1.0 : 1.0
-            for (hinge, direction, radius) in hinges {
-                geometry.append(line(point(hinge, 0), point(hinge, side * radius)))
-                let arc = (0...12).map { step in
-                    let angle = Double(step) * .pi / 24
-                    return point(hinge + direction * radius * cos(angle), side * radius * sin(angle))
-                }
-                geometry += zip(arc, arc.dropFirst()).map { line($0.0, $0.1) }
-            }
-        }
-        return SurveyOpeningSymbol(cut: cut, geometry: geometry, layer: kind.layer)
-    }
-}
-
-struct SurveyOpeningSymbol {
-    let cut: SurveyWall
-    let geometry: [SurveyWall]
-    let layer: String
-}
-
 struct SurveyPlanEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State private var record: SurveyRecord
     @State private var history: [SurveyRecord] = []
     @State private var selected = 0
     @State private var measure = ""
+    @State private var endRotation = ""
+    @State private var cornerX = ""
+    @State private var cornerZ = ""
     @State private var error = ""
     @State private var opening: SurveyOpening?
     @State private var offsetX = ""
@@ -113,6 +47,13 @@ struct SurveyPlanEditor: View {
                         TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
                         DistoControls(connection: disto) { measure = String($0) }
                         Button("Applica alla parete", action: applyLength).disabled(measure.isEmpty)
+                    }
+                    Section("Angoli e spigoli") {
+                        TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
+                        Button("Applica angolo", action: applyAngle).disabled(endRotation.isEmpty)
+                        TextField("Sposta lo spigolo finale su X (m)", text: $cornerX).keyboardType(.numbersAndPunctuation)
+                        TextField("Sposta lo spigolo finale su Y (m)", text: $cornerZ).keyboardType(.numbersAndPunctuation)
+                        Button("Sposta spigolo", action: moveCorner).disabled(cornerX.isEmpty && cornerZ.isEmpty)
                     }
                     Section("Porte e finestre") {
                         Button("Aggiungi apertura sulla parete \(selected + 1)") {
@@ -195,8 +136,10 @@ struct SurveyPlanEditor: View {
 
     private func update(_ change: (inout SurveyRecord) -> Void) {
         history.append(record)
-        change(&record)
-        record.merged = nil
+        var updated = record
+        change(&updated)
+        updated.merged = nil
+        record = updated
         error = ""
     }
 
@@ -204,8 +147,30 @@ struct SurveyPlanEditor: View {
         guard let wall = selectedWall, let length = number(measure), (0.09...100).contains(length), wall.length > 0.001 else {
             error = "Inserisci una lunghezza tra 0,09 e 100 m."; return
         }
-        let deltaX = (wall.x2 - wall.x1) * (length / wall.length - 1)
-        let deltaZ = (wall.z2 - wall.z1) * (length / wall.length - 1)
+        if moveEndpoint(wall, deltaX: (wall.x2 - wall.x1) * (length / wall.length - 1),
+                        deltaZ: (wall.z2 - wall.z1) * (length / wall.length - 1)) { measure = "" }
+    }
+
+    private func applyAngle() {
+        guard let wall = selectedWall, let degrees = number(endRotation), (-180...180).contains(degrees) else {
+            error = "Inserisci un angolo tra −180° e 180°."; return
+        }
+        let angle = degrees * .pi / 180
+        let x = wall.x2 - wall.x1, z = wall.z2 - wall.z1
+        if moveEndpoint(wall, deltaX: x * cos(angle) - z * sin(angle) - x,
+                        deltaZ: x * sin(angle) + z * cos(angle) - z) { endRotation = "" }
+    }
+
+    private func moveCorner() {
+        guard let wall = selectedWall, let x = number(cornerX.isEmpty ? "0" : cornerX),
+              let z = number(cornerZ.isEmpty ? "0" : cornerZ), abs(x) <= 30, abs(z) <= 30 else {
+            error = "Controlla lo spostamento dello spigolo."; return
+        }
+        if moveEndpoint(wall, deltaX: x, deltaZ: z) { cornerX = ""; cornerZ = "" }
+    }
+
+    @discardableResult
+    private func moveEndpoint(_ wall: SurveyWall, deltaX: Double, deltaZ: Double) -> Bool {
         let range = record.rooms?.first { ($0.wallStart..<($0.wallStart + $0.wallCount)).contains(selected) }
             .map { $0.wallStart..<($0.wallStart + $0.wallCount) } ?? record.walls.indices
         var updated = record.walls
@@ -219,8 +184,8 @@ struct SurveyPlanEditor: View {
         }
         guard range.allSatisfy({ updated[$0].length >= 0.05 }),
               typed.allSatisfy({ $0.symbol(in: updated) != nil }) else {
-            error = "Con questa quota una parete o un’apertura non rientra più nel contorno."
-            return
+            error = "Con questa modifica una parete o un’apertura non rientra più nel contorno."
+            return false
         }
         update { plan in
             let oldWalls = plan.walls
@@ -253,7 +218,7 @@ struct SurveyPlanEditor: View {
                 plan.areaM2 = areas.count == rooms.count ? areas.reduce(0, +) : nil
             }
         }
-        measure = ""
+        return true
     }
 
     private func closedArea(_ edges: [SurveyWall]) -> Double? {
@@ -414,7 +379,7 @@ private struct OpeningEditor: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Salva") {
-                        guard (0...wallLength).contains(entry.offset), (0.1...wallLength).contains(entry.width),
+                        guard (0...wallLength).contains(entry.offset), entry.width >= 0.1, entry.width <= wallLength,
                               entry.offset + entry.width <= wallLength + 0.0001,
                               (0.1...5).contains(entry.height), (0...5).contains(entry.sill) else {
                             error = "Controlla le misure, l’apertura deve rientrare nella parete."
