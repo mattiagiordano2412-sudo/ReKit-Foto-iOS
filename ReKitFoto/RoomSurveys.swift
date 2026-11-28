@@ -14,6 +14,7 @@ struct RoomSurveysView: View {
     @State private var recordVideos = true
     @State private var draft: SurveyDraft?
     @State private var completedPlan: SurveyRecord?
+    @State private var appendTarget: SurveyRecord?
     @State private var problem = ""
 
     private var folder: URL {
@@ -23,7 +24,7 @@ struct RoomSurveysView: View {
     var body: some View {
         List {
             Section {
-                Button { scanning = true } label: {
+                Button { appendTarget = nil; scanning = true } label: {
                     Label("Scansiona la casa", systemImage: "viewfinder")
                 }
                 if SurveyCameraController.canScanAutomatically {
@@ -34,25 +35,27 @@ struct RoomSurveysView: View {
                 }
             }
             ForEach(records) { record in
-                NavigationLink(record.name) {
-                    SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord)
+                NavigationLink(record.isDraft == true ? "Riprendi bozza · " + record.name : record.name) {
+                    detail(record)
                 }
             }
         }
         .navigationTitle("Disegna rilievo")
         .onAppear(perform: reload)
-        .fullScreenCover(isPresented: $scanning, onDismiss: { discardDraft(); completedPlan = nil; reload() }) {
+        .fullScreenCover(isPresented: $scanning, onDismiss: { discardDraft(); completedPlan = nil; appendTarget = nil; reload() }) {
             if let completedPlan {
                 NavigationStack {
-                    SurveyDetail(record: completedPlan, videoFolder: videoFolder(completedPlan.id), saveEdits: saveEditedRecord).toolbar {
+                    detail(completedPlan, canScan: false).toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { scanning = false } }
                     }
                 }
             } else if let draft {
                 SurveyReview(draft: draft, projectId: projectId) { record in
-                    try save(record, from: draft)
+                    var destination = appendTarget?.appending(record, includeVideos: true) ?? record
+                    if record.isDraft == true { destination.isDraft = true }
+                    try save(destination, from: draft)
                     discardDraft()
-                    completedPlan = record
+                    completedPlan = destination
                 } cancel: { discardDraft(); scanning = false }
             } else {
                 NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos) { outcome in
@@ -68,6 +71,14 @@ struct RoomSurveysView: View {
         } message: { Text(problem) }
     }
 
+    private func detail(_ record: SurveyRecord, canScan: Bool = true) -> some View {
+        SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord,
+                     otherPlans: records.filter { $0.id != record.id }, onScan: canScan ? { target in
+                         appendTarget = target
+                         scanning = true
+                     } : nil)
+    }
+
     private func videoFolder(_ recordId: String) -> URL {
         folder.appendingPathComponent(recordId, isDirectory: true)
     }
@@ -76,19 +87,19 @@ struct RoomSurveysView: View {
         let manager = FileManager.default
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
         let destination = videoFolder(record.id)
-        var createdVideoFolder = false
+        var copiedVideos: [URL] = []
         do {
             if !draft.videos.isEmpty, let source = draft.temporaryVideoFolder {
-                try manager.createDirectory(at: destination, withIntermediateDirectories: false)
-                createdVideoFolder = true
+                try manager.createDirectory(at: destination, withIntermediateDirectories: true)
                 for clip in draft.videos {
-                    try manager.copyItem(at: source.appendingPathComponent(clip.fileName),
-                                         to: destination.appendingPathComponent(clip.fileName))
+                    let target = destination.appendingPathComponent(clip.fileName)
+                    try manager.copyItem(at: source.appendingPathComponent(clip.fileName), to: target)
+                    copiedVideos.append(target)
                 }
             }
             try JSONEncoder().encode(record).write(to: folder.appendingPathComponent(record.id + ".json"), options: .atomic)
         } catch {
-            if createdVideoFolder { try? manager.removeItem(at: destination) }
+            for url in copiedVideos { try? manager.removeItem(at: url) }
             throw error
         }
     }
@@ -161,6 +172,7 @@ private struct SurveyReview: View {
                     Text("Superficie non disponibile per tutti i locali.").foregroundStyle(.secondary)
                 }
                 TextField("Nome del piano", text: $name)
+                Button("Salva bozza") { commit(asDraft: true) }.disabled(!canSave)
                 SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 if !draft.videos.isEmpty {
                     Label("\(draft.videos.count) video dei locali", systemImage: "video")
@@ -205,23 +217,28 @@ private struct SurveyReview: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla", action: cancel) }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Salva") {
-                        do {
-                            try save(SurveyRecord(version: 1, id: draft.id.uuidString, projectId: projectId,
-                                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-                                walls: draft.walls.map { $0.transformed(scale: factor) },
-                                openings: draft.openings.map { $0.transformed(scale: factor) },
-                                areaM2: draft.area.map { $0 * factor * factor }, method: draft.method, calibration: calibration,
-                                rooms: draft.rooms.map { $0.scaled(factor) },
-                                furniture: draft.furniture.map { $0.transformed(scale: factor) },
-                                excludedFurniture: excluded, merged: draft.merged?.transformed(scale: factor),
-                                videos: draft.videos.isEmpty ? nil : draft.videos))
-                        } catch { self.error = error.localizedDescription }
-                    }.disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                               (!laserInput.isEmpty && calibration == nil))
+                    Button("Salva") { commit(asDraft: false) }.disabled(!canSave)
                 }
             }
         }
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && (laserInput.isEmpty || calibration != nil)
+    }
+
+    private func commit(asDraft: Bool) {
+        do {
+            try save(SurveyRecord(version: 1, id: draft.id.uuidString, projectId: projectId,
+                name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+                walls: draft.walls.map { $0.transformed(scale: factor) },
+                openings: draft.openings.map { $0.transformed(scale: factor) },
+                areaM2: draft.area.map { $0 * factor * factor }, method: draft.method, calibration: calibration,
+                rooms: draft.rooms.map { $0.scaled(factor) },
+                furniture: draft.furniture.map { $0.transformed(scale: factor) },
+                excludedFurniture: excluded, merged: draft.merged?.transformed(scale: factor),
+                videos: draft.videos.isEmpty ? nil : draft.videos, isDraft: asDraft))
+        } catch { self.error = error.localizedDescription }
     }
 
     private func apply() {

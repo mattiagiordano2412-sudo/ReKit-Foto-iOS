@@ -7,6 +7,9 @@ struct SurveyDetail: View {
     @State private var record: SurveyRecord
     let videoFolder: URL
     let saveEdits: ((SurveyRecord) throws -> Void)?
+    let otherPlans: [SurveyRecord]
+    let onScan: ((SurveyRecord) -> Void)?
+    @State private var choosePlan = false
     @State private var room = -1
     @State private var excluded: Set<UUID>
     @State private var sheet: Presentation?
@@ -14,9 +17,12 @@ struct SurveyDetail: View {
     @State private var status = ""
     @State private var delivering = false
 
-    init(record: SurveyRecord, videoFolder: URL, saveEdits: ((SurveyRecord) throws -> Void)? = nil) {
+    init(record: SurveyRecord, videoFolder: URL, saveEdits: ((SurveyRecord) throws -> Void)? = nil,
+         otherPlans: [SurveyRecord] = [], onScan: ((SurveyRecord) -> Void)? = nil) {
         _record = State(initialValue: record)
         self.saveEdits = saveEdits
+        self.otherPlans = otherPlans
+        self.onScan = onScan
         self.videoFolder = videoFolder
         _excluded = State(initialValue: record.excludedFurniture ?? [])
     }
@@ -49,6 +55,15 @@ struct SurveyDetail: View {
             }
             if saveEdits != nil {
                 Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }
+                if let onScan { Button("Rileva un nuovo locale") { onScan(record) } }
+                if !otherPlans.isEmpty { Button("Aggiungi da un’altra bozza o rilievo") { choosePlan = true } }
+                if record.isDraft == true {
+                    Button("Salva come rilievo") {
+                        var updated = record
+                        updated.isDraft = false
+                        saveRecord(updated)
+                    }
+                }
             }
             SurveyFurnitureControls(furniture: localFurniture, excluded: $excluded)
             if let calibration = record.calibration {
@@ -86,6 +101,11 @@ struct SurveyDetail: View {
             if !status.isEmpty { Text(status) }
         }
         .navigationTitle(record.name)
+        .confirmationDialog("Aggiungi locali dal rilievo", isPresented: $choosePlan, titleVisibility: .visible) {
+            ForEach(otherPlans) { other in
+                Button(other.name) { saveRecord(record.appending(other, includeVideos: false)) }
+            }
+        }
         .sheet(item: $sheet) { presentation in
             switch presentation {
             case .edit:
@@ -111,6 +131,11 @@ struct SurveyDetail: View {
         .alert("Esportazione DXF", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
+    }
+
+    private func saveRecord(_ updated: SurveyRecord) {
+        do { try saveEdits?(updated); record = updated }
+        catch { problem = error.localizedDescription }
     }
 
     private enum Presentation: Identifiable {

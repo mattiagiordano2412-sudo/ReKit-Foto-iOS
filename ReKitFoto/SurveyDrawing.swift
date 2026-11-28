@@ -133,6 +133,7 @@ struct SurveyRecord: Codable, Identifiable {
     var merged: SurveyGeometry?
     var videos: [SurveyClip]?
     var specifiedOpenings: [SurveyOpening]?
+    var isDraft: Bool?
 
     func drawing(room index: Int?, excluding: Set<UUID>) throws -> SurveyDrawing {
         let visible = (furniture ?? []).filter { !excluding.contains($0.id) }
@@ -158,6 +159,40 @@ struct SurveyRecord: Codable, Identifiable {
         return SurveyDrawing(name: room.name, geometry: SurveyGeometry(walls: local, openings: localOpenings),
                              labels: [label(room)].compactMap { $0 }, furniture: visible.filter { $0.roomIndex == index },
                              symbols: (specifiedOpenings ?? []).filter { (room.wallStart..<(room.wallStart + room.wallCount)).contains($0.wallIndex) }.compactMap { $0.symbol(in: walls) })
+    }
+
+    func appending(_ source: SurveyRecord, includeVideos: Bool) -> SurveyRecord {
+        var result = self
+        let wallShift = walls.count
+        let roomShift = rooms?.count ?? 0
+        let openingShift = openings.count
+        let right = walls.flatMap { [$0.x1, $0.x2] }.max() ?? 0
+        let left = source.walls.flatMap { [$0.x1, $0.x2] }.min() ?? 0
+        let dx = right - left + 0.5
+        result.walls += source.walls.map { $0.transformed(originX: -dx) }
+        result.openings += source.openings.map { $0.transformed(originX: -dx) }
+        let newRooms = (source.rooms ?? []).map { room in
+            SurveySpace(name: room.name, wallStart: room.wallStart + wallShift, wallCount: room.wallCount, method: room.method,
+                        areaM2: room.areaM2, openingStart: room.openingStart.map { $0 + openingShift }, openingCount: room.openingCount)
+        }
+        result.rooms = (rooms ?? []) + newRooms
+        result.furniture = (furniture ?? []) + (source.furniture ?? []).map { item in
+            var moved = item.transformed(originX: -dx)
+            moved.roomIndex += roomShift
+            return moved
+        }
+        result.excludedFurniture = (excludedFurniture ?? []).union(source.excludedFurniture ?? [])
+        result.specifiedOpenings = (specifiedOpenings ?? []) + (source.specifiedOpenings ?? []).map { opening in
+            var moved = opening
+            moved.id = UUID()
+            moved.wallIndex += wallShift
+            return moved
+        }
+        if let areaM2, let extra = source.areaM2 { result.areaM2 = areaM2 + extra }
+        else { result.areaM2 = nil }
+        if includeVideos { result.videos = (videos ?? []) + (source.videos ?? []) }
+        result.merged = nil
+        return result
     }
 
     private func label(_ room: SurveySpace) -> SurveyLabel? {
