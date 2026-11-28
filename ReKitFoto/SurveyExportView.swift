@@ -10,6 +10,7 @@ struct SurveyDetail: View {
     let otherPlans: [SurveyRecord]
     let onScan: ((SurveyRecord) -> Void)?
     @State private var choosePlan = false
+    @State private var sketchRoom = false
     @State private var room = -1
     @State private var excluded: Set<UUID>
     @State private var sheet: Presentation?
@@ -61,6 +62,7 @@ struct SurveyDetail: View {
             }
             if saveEdits != nil {
                 Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }
+                Button("Disegna un altro locale") { sketchRoom = true }.accessibilityIdentifier("addDrawingRoom")
                 if let onScan { Button("Rileva un nuovo locale") { onScan(record) } }
                 if !availablePlans.isEmpty { Button("Aggiungi da un’altra bozza o rilievo") { choosePlan = true } }
                 if record.isDraft == true {
@@ -110,6 +112,15 @@ struct SurveyDetail: View {
         .confirmationDialog("Aggiungi locali dal rilievo", isPresented: $choosePlan, titleVisibility: .visible) {
             ForEach(availablePlans) { other in
                 Button(other.name) { saveRecord(record.appending(other, includeVideos: false)) }
+            }
+        }
+        .sheet(isPresented: $sketchRoom) {
+            SurveySketchView(project: record.projectId, planName: record.name,
+                             roomName: "Locale " + String((record.rooms?.count ?? 0) + 1),
+                             showPlanName: false) { addition in
+                let updated = record.appending(addition, includeVideos: false)
+                try saveEdits?(updated)
+                record = updated
             }
         }
         .sheet(item: $sheet) { presentation in

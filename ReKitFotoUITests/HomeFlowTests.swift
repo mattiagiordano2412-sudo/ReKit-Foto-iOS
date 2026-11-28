@@ -19,12 +19,12 @@ final class HomeFlowTests: XCTestCase {
         XCTAssertTrue(guided.isEnabled)
         let video = app.switches["surveyVideo"]
         XCTAssertTrue(video.exists)
-        XCTAssertEqual(video.value as? String, "1")
+        XCTAssertEqual(video.value as? String, "0")
         let switchThumb = video.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5))
         switchThumb.tap()
-        XCTAssertEqual(video.value as? String, "0")
-        switchThumb.tap()
         XCTAssertEqual(video.value as? String, "1")
+        switchThumb.tap()
+        XCTAssertEqual(video.value as? String, "0")
         attachScreenshot(app, name: "Disegna rilievo")
         guided.tap()
         XCTAssertTrue(app.buttons["Esci"].waitForExistence(timeout: 5))
@@ -108,3 +108,4 @@ final class HomeFlowTests: XCTestCase {
         add(attachment)
     }
 }
+

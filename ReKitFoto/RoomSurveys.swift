@@ -12,7 +12,9 @@ struct RoomSurveysView: View {
     @State private var records: [SurveyRecord] = []
     @State private var scanning = false
     @State private var useGuided = true
-    @State private var recordVideos = true
+    @State private var recordVideos = false
+    @State private var sketch = false
+    @State private var newlySaved: SurveyRecord?
     @State private var draft: SurveyDraft?
     @State private var completedPlan: SurveyRecord?
     @State private var appendTarget: SurveyRecord?
@@ -25,6 +27,9 @@ struct RoomSurveysView: View {
     var body: some View {
         List {
             Section {
+                Button { sketch = true } label: {
+                    Label("Disegna un locale in pianta", systemImage: "square.dashed")
+                }.accessibilityIdentifier("drawRoom")
                 Button {
                     appendTarget = nil; useGuided = true; scanning = true
                 } label: {
@@ -38,7 +43,7 @@ struct RoomSurveysView: View {
                     }.accessibilityIdentifier("lidarSurvey")
                 }
                 Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
-                Text("Inizia la ripresa, inquadra il pavimento e segna gli angoli del locale.")
+                Text("Inquadra il pavimento e segna gli angoli. La pianta si aggiorna mentre rilevi.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             ForEach(records) { record in
@@ -49,6 +54,15 @@ struct RoomSurveysView: View {
         }
         .navigationTitle("Disegna rilievo")
         .onAppear(perform: reload)
+        .sheet(isPresented: $sketch) {
+            SurveySketchView(project: projectId, roomName: roomName, showPlanName: true) { record in
+                try saveEditedRecord(record)
+                newlySaved = record
+            }
+        }
+        .navigationDestination(isPresented: Binding(get: { newlySaved != nil }, set: { if !$0 { newlySaved = nil } })) {
+            if let newlySaved { detail(newlySaved) }
+        }
         .fullScreenCover(isPresented: $scanning, onDismiss: { discardDraft(); completedPlan = nil; appendTarget = nil; reload() }) {
             if let completedPlan {
                 NavigationStack {
@@ -115,6 +129,7 @@ struct RoomSurveysView: View {
     }
 
     private func saveEditedRecord(_ record: SurveyRecord) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(record).write(to: folder.appendingPathComponent(record.id + ".json"), options: .atomic)
         if completedPlan?.id == record.id { completedPlan = record }
         reload()
@@ -408,6 +423,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private var floorY: Float?
     private let guideLines = SCNNode()
     private let recordingIndicator = UILabel()
+    private let miniMap = LiveSurveyMap()
     private var planFloorY: Float?
     private var scanned: [(name: String, draft: SurveyDraft, capture: CapturedRoom?, video: URL?)] = []
     private var active = false
@@ -443,6 +459,14 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             camera.delegate = self
             camera.scene.rootNode.addChildNode(guideLines)
             addCamera(camera)
+            miniMap.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(miniMap)
+            NSLayoutConstraint.activate([
+                miniMap.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+                miniMap.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
+                miniMap.widthAnchor.constraint(equalToConstant: 150),
+                miniMap.heightAnchor.constraint(equalToConstant: 145)
+            ])
             let reticle = UILabel()
             reticle.text = "+"
             reticle.font = .systemFont(ofSize: 30, weight: .bold)
@@ -451,7 +475,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             view.addSubview(reticle)
             NSLayoutConstraint.activate([reticle.centerXAnchor.constraint(equalTo: view.centerXAnchor),
                                          reticle.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
-            controls(text: "Premi Inizia ripresa del locale, poi inquadra il pavimento.", actions: [
+            controls(text: "Avvia il rilievo, poi inquadra il pavimento.", actions: [
                 ("Inquadra pavimento", { [weak self] in self?.lockFloor() }),
                 ("Segna angolo", { [weak self] in self?.mark() }),
                 ("Annulla angolo", { [weak self] in self?.undo() }),
@@ -754,8 +778,10 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     private func refreshCaptureButton() {
-        let finish = guided != nil ? "Chiudi contorno e termina ripresa" : "Termina ripresa"
-        captureButton?.setTitle(active ? finish : "Inizia ripresa del locale", for: .normal)
+        let finish = !recordVideos ? "Chiudi contorno" : "Chiudi contorno e termina ripresa"
+        let start = recordVideos ? "Inizia ripresa del locale" : "Inizia rilievo del locale"
+        let activeTitle = guided != nil ? finish : "Termina scansione"
+        captureButton?.setTitle(active ? activeTitle : start, for: .normal)
         captureButton?.isEnabled = started && !processing && !completed &&
             AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
@@ -779,7 +805,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private func lockFloor() {
         guard active, !processing, let camera = guided else {
-            prompt.text = "Premi prima Inizia ripresa del locale."
+            prompt.text = "Avvia prima il rilievo del locale."
             return
         }
         guard corners.isEmpty else {
@@ -851,6 +877,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     private func redrawGuide() {
+        miniMap.rooms = scanned.map { $0.draft.walls }
+        miniMap.points = corners.map { anchor in
+            let p = anchor.transform.columns.3
+            return SurveyPoint(x: Double(p.x), z: Double(p.z))
+        }
+        miniMap.setNeedsDisplay()
         guideLines.childNodes.forEach { $0.removeFromParentNode() }
         for (a, b) in zip(corners, corners.dropFirst()) {
             let first = a.transform.columns.3, last = b.transform.columns.3
@@ -931,7 +963,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             self.processing = false
             self.clearGuide()
             self.refreshCaptureButton()
-            self.prompt.text = "Premi Inizia ripresa per ripetere il rilievo."
+            self.prompt.text = "Avvia di nuovo il rilievo del locale."
         })
         dialog.addAction(UIAlertAction(title: "Aggiungi", style: .default) { [weak self, weak dialog] _ in
             guard let self else { return }
@@ -950,6 +982,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard !processing, !active, let removed = scanned.popLast() else { return }
         if let clip = removed.video { try? FileManager.default.removeItem(at: clip) }
         if scanned.isEmpty { planFloorY = nil }
+        redrawGuide()
         prompt.text = "\(scanned.count) locali nella pianta."
     }
 
@@ -1075,5 +1108,59 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             min(simd_distance(SIMD2(wall.x1,wall.z1),point), simd_distance(SIMD2(wall.x2,wall.z2),point))
         }
         func cross(_ a: SIMD2<Double>, _ b: SIMD2<Double>) -> Double { a.x*b.y - a.y*b.x }
+    }
+}
+private final class LiveSurveyMap: UIView {
+    var points: [SurveyPoint] = []
+    var rooms: [[SurveyWall]] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = UIColor(white: 0.10, alpha: 0.86)
+        layer.cornerRadius = 12
+        clipsToBounds = true
+        isUserInteractionEnabled = false
+        isAccessibilityElement = true
+        accessibilityLabel = "Pianta in tempo reale"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ rect: CGRect) {
+        let attributes: [NSAttributedString.Key: Any] = [.font: UIFont.systemFont(ofSize: 11, weight: .semibold),
+                                                       .foregroundColor: UIColor.white]
+        ("Pianta in tempo reale" as NSString).draw(at: CGPoint(x: 10, y: 8), withAttributes: attributes)
+        let completed = rooms.flatMap { $0 }
+        let all = points + completed.flatMap { [SurveyPoint(x: $0.x1, z: $0.z1), SurveyPoint(x: $0.x2, z: $0.z2)] }
+        guard let first = all.first else { return }
+        let xs = all.map(\.x), zs = all.map(\.z)
+        let minX = xs.min() ?? first.x, minZ = zs.min() ?? first.z
+        let width = (xs.max() ?? minX) - minX, height = (zs.max() ?? minZ) - minZ
+        let scale = min((rect.width - 22) / max(width, 0.6), (rect.height - 48) / max(height, 0.6))
+        func plot(_ x: Double, _ z: Double) -> CGPoint {
+            CGPoint(x: (rect.width - width * scale) / 2 + (x - minX) * scale,
+                    y: (rect.height - height * scale) / 2 + 9 + (z - minZ) * scale)
+        }
+        let completedLines = UIBezierPath()
+        for wall in completed {
+            completedLines.move(to: plot(wall.x1, wall.z1))
+            completedLines.addLine(to: plot(wall.x2, wall.z2))
+        }
+        UIColor.white.withAlphaComponent(0.6).setStroke()
+        completedLines.lineWidth = 1.5
+        completedLines.stroke()
+        guard let start = points.first else { return }
+        let current = UIBezierPath()
+        current.move(to: plot(start.x, start.z))
+        for item in points.dropFirst() { current.addLine(to: plot(item.x, item.z)) }
+        UIColor.systemCyan.setStroke()
+        UIColor.systemCyan.setFill()
+        current.lineWidth = 2
+        current.stroke()
+        for item in points {
+            let p = plot(item.x, item.z)
+            UIBezierPath(ovalIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)).fill()
+        }
+        accessibilityValue = "\(points.count) angoli segnati"
     }
 }

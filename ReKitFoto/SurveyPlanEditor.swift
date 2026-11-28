@@ -1,4 +1,6 @@
 import SwiftUI
+import PhotosUI
+import UIKit
 
 struct SurveyPlanEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -409,5 +411,263 @@ private struct OpeningEditor: View {
             TextField("Metri", value: value, format: .number.precision(.fractionLength(0...3)))
                 .keyboardType(.decimalPad).multilineTextAlignment(.trailing)
         }
+    }
+}
+struct SurveySketchView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var planName: String
+    @State private var roomName: String
+    @State private var points: [SurveyPoint] = []
+    @State private var rectangle = true
+    @State private var orthogonal = true
+    @State private var width = "4"
+    @State private var depth = "3"
+    @State private var zoom = 1.0
+    @State private var error = ""
+    @State private var measuring: Dimension?
+    @State private var photo: PhotosPickerItem?
+    @State private var background: UIImage?
+    @State private var calibrationPoints: [CGPoint] = []
+    @State private var reference = ""
+    @State private var metersPerImageWidth: Double?
+    @StateObject private var disto = DistoConnection()
+    let project: String
+    let showPlanName: Bool
+    let saved: (SurveyRecord) throws -> Void
+
+    private enum Dimension { case width, depth, reference }
+
+    init(project: String, planName: String = "Piano terra", roomName: String,
+         showPlanName: Bool, saved: @escaping (SurveyRecord) throws -> Void) {
+        self.project = project
+        self.showPlanName = showPlanName
+        self.saved = saved
+        _planName = State(initialValue: planName)
+        _roomName = State(initialValue: roomName.isEmpty ? "Locale 1" : roomName)
+    }
+
+    private var outline: [SurveyPoint] {
+        guard rectangle, let w = number(width), let d = number(depth),
+              (0.1...100).contains(w), (0.1...100).contains(d) else { return rectangle ? [] : points }
+        return SurveySketch.rectangle(width: w, depth: d)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if showPlanName { TextField("Nome del piano", text: $planName).accessibilityIdentifier("sketchPlanName") }
+                TextField("Nome del locale", text: $roomName).accessibilityIdentifier("sketchRoomName")
+                Picker("Forma", selection: $rectangle) {
+                    Text("Rettangolo").tag(true)
+                    Text("Forma libera").tag(false)
+                }.pickerStyle(.segmented)
+                if rectangle {
+                    TextField("Larghezza (m)", text: $width).keyboardType(.decimalPad).accessibilityIdentifier("sketchWidth")
+                    TextField("Profondità (m)", text: $depth).keyboardType(.decimalPad).accessibilityIdentifier("sketchDepth")
+                    distanceMenu
+                } else {
+                    if background == nil { Toggle("Aggancia a orizzontale e verticale", isOn: $orthogonal) }
+                    PhotosPicker(selection: $photo, matching: .images) {
+                        Label("Ricalca una planimetria da foto", systemImage: "photo")
+                    }.disabled(!points.isEmpty)
+                    if background != nil && metersPerImageWidth == nil {
+                        Text("Tocca i due estremi di una misura nota sulla planimetria.")
+                        TextField("Distanza reale in metri", text: $reference).keyboardType(.decimalPad)
+                        Button("Imposta scala", action: calibrate).disabled(calibrationPoints.count != 2)
+                        Button("Leggi distanza con DISTO") { measuring = .reference }
+                    }
+                }
+                canvas
+                if !rectangle {
+                    HStack {
+                        Button("Annulla ultimo punto") {
+                            if background != nil && metersPerImageWidth == nil {
+                                if !calibrationPoints.isEmpty { calibrationPoints.removeLast() }
+                            } else if !points.isEmpty { points.removeLast() }
+                        }.buttonStyle(.borderless).disabled(points.isEmpty && calibrationPoints.isEmpty)
+                        Spacer()
+                        Text("\(points.count) angoli")
+                    }
+                    if background == nil {
+                        Stepper("Zoom griglia", value: $zoom, in: 0.5...2, step: 0.25)
+                    }
+                }
+                if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("Disegna locale")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Aggiungi", action: addRoom).accessibilityIdentifier("saveSketch")
+                }
+            }
+            .onChange(of: photo) { item in
+                guard let item else { return }
+                Task {
+                    do {
+                        guard let data = try await item.loadTransferable(type: Data.self),
+                              let image = UIImage(data: data), image.size.width > 0 else {
+                            throw SurveyError(message: "Immagine non leggibile.")
+                        }
+                        background = image
+                        calibrationPoints = []
+                        metersPerImageWidth = nil
+                        points = []
+                    } catch { self.error = error.localizedDescription }
+                }
+            }
+            .sheet(isPresented: Binding(get: { measuring != nil }, set: { if !$0 { measuring = nil } })) {
+                NavigationStack {
+                    Form {
+                        DistoControls(connection: disto) { value in
+                            switch measuring {
+                            case .width: width = String(value)
+                            case .depth: depth = String(value)
+                            case .reference: reference = String(value)
+                            case nil: break
+                            }
+                            measuring = nil
+                        }
+                    }.navigationTitle("Misura con DISTO")
+                        .toolbar { Button("Chiudi") { measuring = nil } }
+                }.onDisappear { disto.stop() }
+            }
+        }
+    }
+
+    private var distanceMenu: some View {
+        Menu("Misura con DISTO") {
+            Button("Larghezza") { measuring = .width }
+            Button("Profondità") { measuring = .depth }
+        }
+    }
+
+    private var canvas: some View {
+        GeometryReader { proxy in
+            let viewport = SketchViewport(size: proxy.size, outline: rectangle ? outline : [],
+                                          zoom: zoom, image: rectangle ? nil : background,
+                                          imageWidthMeters: metersPerImageWidth)
+            Canvas { context, size in
+                if let image = viewport.image {
+                    context.draw(Image(uiImage: image), in: viewport.photoRect)
+                } else {
+                    var grid = Path()
+                    let spacing = viewport.unit
+                    for x in stride(from: viewport.origin.x.truncatingRemainder(dividingBy: spacing), to: size.width, by: spacing) {
+                        grid.move(to: CGPoint(x: x, y: 0)); grid.addLine(to: CGPoint(x: x, y: size.height))
+                    }
+                    for y in stride(from: viewport.origin.y.truncatingRemainder(dividingBy: spacing), to: size.height, by: spacing) {
+                        grid.move(to: CGPoint(x: 0, y: y)); grid.addLine(to: CGPoint(x: size.width, y: y))
+                    }
+                    context.stroke(grid, with: .color(.gray.opacity(0.25)))
+                }
+                var perimeter = Path()
+                let plotted = outline.map(viewport.project)
+                if let first = plotted.first {
+                    perimeter.move(to: first)
+                    for point in plotted.dropFirst() { perimeter.addLine(to: point) }
+                    if plotted.count >= 3 {
+                        perimeter.closeSubpath()
+                        context.fill(perimeter, with: .color(rekitBlue.opacity(0.15)))
+                    }
+                    context.stroke(perimeter, with: .color(rekitBlue), lineWidth: 2)
+                }
+                for mark in plotted + (metersPerImageWidth == nil ? calibrationPoints.map(viewport.imagePoint) : []) {
+                    context.fill(Path(ellipseIn: CGRect(x: mark.x - 4, y: mark.y - 4, width: 8, height: 8)),
+                                 with: .color(rekitBlue))
+                }
+            }.background(Color(uiColor: .secondarySystemBackground))
+                .contentShape(Rectangle())
+                .gesture(SpatialTapGesture().onEnded { addPoint($0.location, viewport: viewport) })
+                .accessibilityIdentifier("sketchGrid")
+                .accessibilityLabel("Griglia della planimetria")
+        }.frame(height: 270)
+    }
+
+    private func addPoint(_ location: CGPoint, viewport: SketchViewport) {
+        guard !rectangle else { return }
+        if viewport.image != nil && metersPerImageWidth == nil {
+            guard viewport.photoRect.contains(location) else { return }
+            if calibrationPoints.count == 2 { calibrationPoints = [] }
+            calibrationPoints.append(viewport.normalizedImage(location))
+            return
+        }
+        if viewport.image != nil && !viewport.photoRect.contains(location) { return }
+        var point = viewport.unproject(location)
+        if orthogonal, viewport.image == nil {
+            point.x = (point.x * 4).rounded() / 4
+            point.z = (point.z * 4).rounded() / 4
+            if let last = points.last {
+                let dx = abs(point.x - last.x), dz = abs(point.z - last.z)
+                if min(dx, dz) < max(dx, dz) * 0.18 {
+                    if dx < dz { point.x = last.x } else { point.z = last.z }
+                }
+            }
+        }
+        guard points.count < 120 else { return }
+        if let first = points.first, points.count >= 3, point.distance(to: first) < 0.18 { addRoom(); return }
+        if (points.last?.distance(to: point) ?? 1) >= 0.09 { points.append(point); error = "" }
+    }
+
+    private func calibrate() {
+        guard let image = background, calibrationPoints.count == 2, let distance = number(reference),
+              (0.09...100).contains(distance) else { error = "Inserisci la distanza reale tra i due punti."; return }
+        let a = calibrationPoints[0], b = calibrationPoints[1]
+        let ratio = image.size.height / image.size.width
+        let fractionalDistance = hypot(b.x - a.x, (b.y - a.y) * ratio)
+        guard fractionalDistance > 0.01 else { error = "Scegli due punti più distanti sulla foto."; return }
+        metersPerImageWidth = distance / fractionalDistance
+        error = ""
+    }
+
+    private func addRoom() {
+        let plan = planName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let room = roomName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !plan.isEmpty, !room.isEmpty else { error = "Inserisci il nome del piano e del locale."; return }
+        do {
+            let record = try SurveySketch.room(outline, name: room, project: project, planName: plan)
+            try saved(record)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func number(_ value: String) -> Double? {
+        guard let result = Double(value.replacingOccurrences(of: ",", with: ".")), result.isFinite else { return nil }
+        return result
+    }
+}
+
+private struct SketchViewport {
+    let image: UIImage?
+    let photoRect: CGRect
+    let unit: Double
+    let origin: CGPoint
+
+    init(size: CGSize, outline: [SurveyPoint], zoom: Double, image: UIImage?, imageWidthMeters: Double?) {
+        self.image = image
+        if let image, image.size.width > 0, image.size.height > 0 {
+            let scale = min(size.width / image.size.width, size.height / image.size.height)
+            let width = image.size.width * scale, height = image.size.height * scale
+            photoRect = CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height)
+            origin = photoRect.origin
+            unit = max(0.01, width / (imageWidthMeters ?? 1))
+        } else if let end = outline.dropFirst(2).first {
+            photoRect = .zero
+            unit = max(0.1, min((size.width - 60) / end.x, (size.height - 60) / end.z))
+            origin = CGPoint(x: (size.width - end.x * unit) / 2, y: (size.height - end.z * unit) / 2)
+        } else {
+            photoRect = .zero
+            unit = 34 * zoom
+            origin = CGPoint(x: size.width / 2, y: size.height / 2)
+        }
+    }
+
+    func project(_ point: SurveyPoint) -> CGPoint { CGPoint(x: origin.x + point.x * unit, y: origin.y + point.z * unit) }
+    func unproject(_ point: CGPoint) -> SurveyPoint { SurveyPoint(x: (point.x - origin.x) / unit, z: (point.y - origin.y) / unit) }
+    func normalizedImage(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: (point.x - photoRect.minX) / photoRect.width, y: (point.y - photoRect.minY) / photoRect.height)
+    }
+    func imagePoint(_ point: CGPoint) -> CGPoint {
+        CGPoint(x: photoRect.minX + point.x * photoRect.width, y: photoRect.minY + point.y * photoRect.height)
     }
 }

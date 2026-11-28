@@ -355,3 +355,60 @@ struct SurveyError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }
+struct SurveyPoint: Codable, Equatable {
+    var x: Double
+    var z: Double
+
+    func distance(to point: SurveyPoint) -> Double { hypot(point.x - x, point.z - z) }
+}
+
+enum SurveySketch {
+    static func rectangle(width: Double, depth: Double) -> [SurveyPoint] {
+        [.init(x: 0, z: 0), .init(x: width, z: 0), .init(x: width, z: depth), .init(x: 0, z: depth)]
+    }
+
+    static func room(_ points: [SurveyPoint], name: String, project: String, planName: String) throws -> SurveyRecord {
+        guard (3...120).contains(points.count), points.allSatisfy({ $0.x.isFinite && $0.z.isFinite }) else {
+            throw SurveyError(message: "Segna almeno tre angoli per chiudere il locale.")
+        }
+        let walls = points.indices.map { index in
+            let a = points[index], b = points[(index + 1) % points.count]
+            return SurveyWall(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+        }
+        guard walls.allSatisfy({ $0.length >= 0.09 }) else {
+            throw SurveyError(message: "Due angoli sono troppo vicini.")
+        }
+        for i in walls.indices {
+            for j in walls.indices where j > i + 1 && !(i == 0 && j == walls.count - 1) {
+                if crosses(walls[i], walls[j]) {
+                    throw SurveyError(message: "Il perimetro si incrocia. Correggi gli angoli prima di chiuderlo.")
+                }
+            }
+        }
+        let area = abs(walls.reduce(0.0) { $0 + $1.x1 * $1.z2 - $1.x2 * $1.z1 }) / 2
+        guard area >= 0.10 else { throw SurveyError(message: "L’area del locale è troppo piccola.") }
+        let room = SurveySpace(name: name, wallStart: 0, wallCount: walls.count, method: "sketch",
+                               areaM2: area, openingStart: 0, openingCount: 0)
+        return SurveyRecord(version: 1, id: UUID().uuidString, projectId: project, name: planName,
+                            walls: walls, openings: [], areaM2: area, method: "sketch", calibration: nil,
+                            rooms: [room], isDraft: true)
+    }
+
+    static func crosses(_ a: SurveyWall, _ b: SurveyWall) -> Bool {
+        let tolerance = 0.000001
+        func orientation(_ line: SurveyWall, _ x: Double, _ z: Double) -> Double {
+            (line.x2 - line.x1) * (z - line.z1) - (line.z2 - line.z1) * (x - line.x1)
+        }
+        func contains(_ wall: SurveyWall, _ x: Double, _ z: Double) -> Bool {
+            x >= min(wall.x1, wall.x2) - tolerance && x <= max(wall.x1, wall.x2) + tolerance
+                && z >= min(wall.z1, wall.z2) - tolerance && z <= max(wall.z1, wall.z2) + tolerance
+        }
+        let a1 = orientation(a, b.x1, b.z1), a2 = orientation(a, b.x2, b.z2)
+        let b1 = orientation(b, a.x1, a.z1), b2 = orientation(b, a.x2, a.z2)
+        if a1 * a2 < -tolerance && b1 * b2 < -tolerance { return true }
+        return (abs(a1) < tolerance && contains(a, b.x1, b.z1))
+            || (abs(a2) < tolerance && contains(a, b.x2, b.z2))
+            || (abs(b1) < tolerance && contains(b, a.x1, a.z1))
+            || (abs(b2) < tolerance && contains(b, a.x2, a.z2))
+    }
+}
