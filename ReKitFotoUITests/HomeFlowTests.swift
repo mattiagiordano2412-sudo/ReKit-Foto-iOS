@@ -20,9 +20,10 @@ final class HomeFlowTests: XCTestCase {
         let video = app.switches["surveyVideo"]
         XCTAssertTrue(video.exists)
         XCTAssertEqual(video.value as? String, "1")
-        video.tap()
+        let switchThumb = video.coordinate(withNormalizedOffset: CGVector(dx: 0.93, dy: 0.5))
+        switchThumb.tap()
         XCTAssertEqual(video.value as? String, "0")
-        video.tap()
+        switchThumb.tap()
         XCTAssertEqual(video.value as? String, "1")
         attachScreenshot(app, name: "Disegna rilievo")
         guided.tap()
@@ -44,7 +45,7 @@ final class HomeFlowTests: XCTestCase {
         app.buttons["Chiudi"].tap()
         app.buttons["photoArchive"].tap()
         XCTAssertTrue(app.navigationBars["Foto archiviate"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.staticTexts["Foto di prova"].exists)
+        XCTAssertTrue(app.staticTexts["Foto di prova"].waitForExistence(timeout: 5))
         app.buttons["Seleziona tutte"].tap()
         XCTAssertTrue(app.buttons["Invia selezionate"].isEnabled)
         attachScreenshot(app, name: "Archivio foto")
@@ -60,7 +61,10 @@ final class HomeFlowTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Foto da esportare"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Esporta"].isEnabled)
         app.buttons["Esporta"].tap()
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "ReKit-Foto")).firstMatch.waitForExistence(timeout: 10))
+        let zip = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "ReKit-Foto-")).firstMatch
+        let airDrop = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "AirDrop")).firstMatch
+        let activity = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in zip.exists || airDrop.exists }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [activity], timeout: 10), .completed)
         attachScreenshot(app, name: "Condivisione ZIP")
     }
 

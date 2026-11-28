@@ -47,7 +47,7 @@ private struct AndroidSplashFrame: View {
     let progress: Double
     private let colors: [UInt32] = [0x313436, 0x363A3B, 0x333638, 0x292C2E, 0x252729, 0x272A2C, 0x2D3032, 0x303234]
     private let construction = UIImage(named: "AndroidConstruction")
-    private let logo = UIImage(named: "rekit_home_logo")
+    private let logo = UIImage(named: "RekitHomeLogo")
 
     var body: some View {
         Canvas { context, size in draw(context, size: size) }

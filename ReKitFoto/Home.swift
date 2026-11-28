@@ -173,7 +173,7 @@ struct Home: View {
                     Image(uiImage: cover).resizable().scaledToFill()
                         .frame(width: bounds.size.width, height: bounds.size.height).clipped()
                 } else {
-                    Image("rekit_home_logo").resizable().scaledToFit()
+                    Image("RekitHomeLogo").resizable().scaledToFit()
                         .frame(width: bounds.size.width, height: bounds.size.height)
                 }
             }.frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 14))
@@ -338,7 +338,7 @@ struct Home: View {
         try bytes.write(to: file)
         let imported = try archive.importCatalog(from: file)
         projectId = imported.id
-        guard let image = UIImage(named: "rekit_home_logo"), let photo = image.jpegData(compressionQuality: 0.7) else { return }
+        guard let image = UIImage(named: "RekitHomeLogo"), let photo = image.jpegData(compressionQuality: 0.7) else { return }
         let id = UUID().uuidString.lowercased()
         let capture = Capture(id: id, projectId: imported.id, capturedAt: "2026-11-28T15:00:00Z",
                               roomId: "bagno", room: "Bagno", roomLevel: "P0", stage: "Durante", note: "Foto di prova",
