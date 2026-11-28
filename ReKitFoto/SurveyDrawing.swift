@@ -45,18 +45,55 @@ struct SurveyWall: Codable {
     }
 }
 
+enum SurveyObjectGroup: String, Codable, CaseIterable, Identifiable {
+    case furniture, fixtures, appliances, other
+    var id: Self { self }
+    var title: String {
+        switch self {
+        case .furniture: return "Arredi"
+        case .fixtures: return "Sanitari"
+        case .appliances: return "Elettrodomestici"
+        case .other: return "Altri oggetti"
+        }
+    }
+}
+
 struct SurveyFurniture: Codable, Identifiable {
     let id: UUID
     let name: String
     var roomIndex: Int
     var outline: [SurveyWall]
     var heightM: Double?
+    var group: SurveyObjectGroup?
+    var confidence: String?
+    var category: SurveyObjectGroup { group ?? .furniture }
 
     func transformed(scale: Double = 1, originX: Double = 0, originZ: Double = 0) -> SurveyFurniture {
         var copy = self
         copy.heightM = heightM.map { $0 * scale }
         copy.outline = outline.map { $0.transformed(scale: scale, originX: originX, originZ: originZ) }
         return copy
+    }
+}
+
+enum SurveyObjectPlacement {
+    static func make(id: UUID = UUID(), name: String, group: SurveyObjectGroup, confidence: String? = nil,
+                     roomIndex: Int, center: SurveyPoint, width: Double, depth: Double,
+                     angle: Double, height: Double?) -> SurveyFurniture? {
+        guard center.x.isFinite, center.z.isFinite, angle.isFinite,
+              width.isFinite, depth.isFinite, width > 0.03, depth > 0.03 else { return nil }
+        let corners = SurveySketch.rectangle(width: width, depth: depth).map { point in
+            let x = point.x - width / 2, z = point.z - depth / 2
+            return SurveyPoint(x: center.x + x * cos(angle) - z * sin(angle),
+                               z: center.z + x * sin(angle) + z * cos(angle))
+        }
+        let outline = corners.indices.map { index in
+            let a = corners[index], b = corners[(index + 1) % corners.count]
+            return SurveyWall(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+        }
+        return .init(id: id, name: name, roomIndex: roomIndex, outline: outline,
+                     heightM: height.flatMap { $0.isFinite && $0 > 0 ? $0 : nil },
+                     group: group, confidence: confidence)
     }
 }
 

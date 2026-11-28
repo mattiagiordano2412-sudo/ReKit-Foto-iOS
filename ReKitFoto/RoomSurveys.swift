@@ -42,6 +42,14 @@ struct RoomSurveysView: View {
                         Label("Scansione LiDAR · Rileva aperture e arredi", systemImage: "cube")
                     }.accessibilityIdentifier("lidarSurvey")
                 }
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.environment["REKIT_UI_FIXTURE"] == "scan" {
+                    Button("Verifica scansione campione") {
+                        draft = Self.simulatedScan()
+                        scanning = true
+                    }.accessibilityIdentifier("surveyScanFixture")
+                }
+                #endif
                 Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
                 Text("Per inserire aperture e arredi in automatico, usa la scansione LiDAR. Puoi salvare anche il video.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -93,6 +101,27 @@ struct RoomSurveysView: View {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private static func simulatedScan() -> SurveyDraft {
+        let points = SurveySketch.rectangle(width: 4, depth: 3)
+        let walls = points.indices.map { index in
+            let a = points[index], b = points[(index + 1) % points.count]
+            return SurveyWall(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+        }
+        let objects = [
+            SurveyObjectPlacement.make(name: "Divano", group: .furniture, confidence: "Alta", roomIndex: 0,
+                center: .init(x: 2, z: 1.5), width: 1.8, depth: 0.8, angle: 0, height: 0.9),
+            SurveyObjectPlacement.make(name: "Lavabo", group: .fixtures, confidence: "Media", roomIndex: 0,
+                center: .init(x: 3, z: 0.75), width: 0.6, depth: 0.4, angle: 0, height: 0.8)
+        ].compactMap { $0 }
+        let opening = SurveyOpening(wallIndex: 0, kind: .french, offset: 1, width: 1.2)
+        let cuts = [opening.symbol(in: walls)?.cut].compactMap { $0 }
+        return .init(walls: walls, openings: cuts, area: 12, method: "roomplan-lidar-house",
+                     rooms: [.init(name: "Soggiorno", wallStart: 0, wallCount: 4, method: "roomplan-lidar", areaM2: 12)],
+                     furniture: objects, specifiedOpenings: [opening])
+    }
+    #endif
 
     private func detail(_ record: SurveyRecord, canScan: Bool = true) -> some View {
         SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord,
@@ -300,6 +329,7 @@ struct SurveyCanvas: View {
     var openingSymbols: [SurveyWall] = []
     var draggingWalls: Range<Int>?
     var onDrag: ((SurveyPoint) -> Void)?
+    var onElementDrag: ((SurveyPoint, SurveyPoint) -> Void)?
     @State private var drag: CGSize = .zero
 
     var body: some View {
@@ -372,9 +402,12 @@ struct SurveyCanvas: View {
                 .onChanged { drag = $0.translation }
                 .onEnded { event in
                     drag = .zero
-                    guard let onDrag, let projection = Projection(walls: walls, size: proxy.size) else { return }
-                    onDrag(SurveyPoint(x: Double(event.translation.width) / projection.scale, z: Double(event.translation.height) / projection.scale))
-                }, including: onDrag == nil ? .none : .gesture)
+                    guard let projection = Projection(walls: walls, size: proxy.size) else { return }
+                    let offset = SurveyPoint(x: Double(event.translation.width) / projection.scale,
+                                             z: Double(event.translation.height) / projection.scale)
+                    onDrag?(offset)
+                    onElementDrag?(projection.world(event.startLocation), offset)
+                }, including: onDrag == nil && onElementDrag == nil ? .none : .gesture)
             .simultaneousGesture(SpatialTapGesture().onEnded { event in
                 guard let wallPicked, let projection = Projection(walls: walls, size: proxy.size) else { return }
                 var distance: CGFloat = 22
@@ -389,7 +422,7 @@ struct SurveyCanvas: View {
                     if gap < distance { distance = gap; selected = index }
                 }
                 if let selected { wallPicked(selected) }
-            }, including: wallPicked == nil || onDrag != nil ? .none : .gesture)
+            }, including: wallPicked == nil || onDrag != nil || onElementDrag != nil ? .none : .gesture)
         }.frame(minHeight: 250).accessibilityLabel("Planimetria quotata")
     }
 
@@ -411,6 +444,10 @@ struct SurveyCanvas: View {
             self.scale = scale
             left = (Double(size.width) - width * scale) / 2
             top = (Double(size.height) - height * scale) / 2
+        }
+
+        func world(_ point: CGPoint) -> SurveyPoint {
+            .init(x: minX + (Double(point.x) - left) / scale, z: minZ + (Double(point.y) - top) / scale)
         }
 
         func point(_ x: Double, _ z: Double) -> CGPoint {
@@ -777,17 +814,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     private func furniture(_ object: CapturedRoom.Object) -> SurveyFurniture? {
-        let halfX = object.dimensions.x / 2, halfZ = object.dimensions.z / 2
-        guard halfX.isFinite, halfZ.isFinite, halfX > 0.015, halfZ > 0.015 else { return nil }
-        let corners = [
-            SIMD4<Float>(-halfX, 0, -halfZ, 1), SIMD4<Float>(halfX, 0, -halfZ, 1),
-            SIMD4<Float>(halfX, 0, halfZ, 1), SIMD4<Float>(-halfX, 0, halfZ, 1)
-        ].map { object.transform * $0 }
-        let outline = corners.indices.map { index in
-            let a = corners[index], b = corners[(index + 1) % corners.count]
-            return SurveyWall(x1: Double(a.x), z1: Double(a.z), x2: Double(b.x), z2: Double(b.z))
-        }
-        guard outline.allSatisfy({ $0.length.isFinite }) else { return nil }
+        let center = object.transform.columns.3
+        let axis = object.transform.columns.0
         let category = String(describing: object.category).prefix { $0 != "(" }
         let names = [
             "storage": "Mobile", "refrigerator": "Frigorifero", "stove": "Piano cottura",
@@ -796,9 +824,24 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             "table": "Tavolo", "sofa": "Divano", "chair": "Sedia", "fireplace": "Camino",
             "television": "Televisore", "stairs": "Scala"
         ]
-        let height = Double(object.dimensions.y)
-        return SurveyFurniture(id: UUID(), name: names[String(category)] ?? "Oggetto", roomIndex: 0,
-                               outline: outline, heightM: height.isFinite && height > 0 ? height : nil)
+        let group: SurveyObjectGroup
+        switch category {
+        case "sink", "toilet", "bathtub": group = .fixtures
+        case "refrigerator", "stove", "washerDryer", "oven", "dishwasher", "television": group = .appliances
+        case "storage", "bed", "table", "sofa", "chair": group = .furniture
+        default: group = .other
+        }
+        let confidence: String
+        switch object.confidence {
+        case .high: confidence = "Alta"
+        case .medium: confidence = "Media"
+        case .low: confidence = "Bassa"
+        @unknown default: confidence = "Non disponibile"
+        }
+        return SurveyObjectPlacement.make(name: names[String(category)] ?? "Oggetto", group: group,
+            confidence: confidence, roomIndex: 0, center: .init(x: Double(center.x), z: Double(center.z)),
+            width: Double(object.dimensions.x), depth: Double(object.dimensions.z),
+            angle: atan2(Double(axis.z), Double(axis.x)), height: Double(object.dimensions.y))
     }
 
     private func reportCaptureError(_ message: String) {

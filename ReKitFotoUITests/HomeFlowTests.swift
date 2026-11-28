@@ -135,10 +135,39 @@ final class HomeFlowTests: XCTestCase {
     }
 
     @MainActor
-    private func launch(withCatalog: Bool = false) -> XCUIApplication {
+    func testScanReviewPersistsDetectedFurnitureAndCategorySelection() {
+        let app = launch(fixture: "scan")
+        let survey = app.buttons["drawSurvey"]
+        XCTAssertTrue(survey.waitForExistence(timeout: 15))
+        survey.tap()
+        let scan = app.buttons["surveyScanFixture"]
+        XCTAssertTrue(scan.waitForExistence(timeout: 6))
+        scan.tap()
+        let count = app.descendants(matching: .any)["surveyObjectCount"].firstMatch
+        reveal(count, in: app)
+        XCTAssertTrue(app.staticTexts["2 / 2"].exists)
+        let furniture = app.switches["surveyGroup-furniture"]
+        reveal(furniture, in: app)
+        let thumb = furniture.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5))
+        thumb.tap()
+        XCTAssertTrue(app.staticTexts["1 / 2"].waitForExistence(timeout: 5))
+        app.buttons["Salva"].tap()
+        XCTAssertTrue(app.navigationBars["Piano terra"].waitForExistence(timeout: 6))
+        app.buttons["Chiudi"].tap()
+        let saved = app.buttons["Piano terra"]
+        XCTAssertTrue(saved.waitForExistence(timeout: 6))
+        saved.tap()
+        let savedCount = app.descendants(matching: .any)["surveyObjectCount"].firstMatch
+        reveal(savedCount, in: app)
+        XCTAssertTrue(app.staticTexts["1 / 2"].exists)
+        attachScreenshot(app, name: "Oggetti della scansione campione")
+    }
+
+    @MainActor
+    private func launch(withCatalog: Bool = false, fixture: String? = nil) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["REKIT_UI_SESSION"] = UUID().uuidString
-        if withCatalog { app.launchEnvironment["REKIT_UI_FIXTURE"] = "catalog" }
+        app.launchEnvironment["REKIT_UI_FIXTURE"] = withCatalog ? "catalog" : fixture
         app.launch()
         return app
     }

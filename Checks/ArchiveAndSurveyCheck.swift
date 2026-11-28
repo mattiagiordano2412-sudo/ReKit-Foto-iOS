@@ -76,6 +76,19 @@ import Foundation
         movedOpening.wallIndex = 1
         precondition(movedOpening.symbol(in: [scannedWall, shiftedWall])?.cut.x1 == 2)
         precondition(movedOpening.symbol(in: [scannedWall, shiftedWall])?.cut.z1 == 0.4)
+        let furniture = SurveyObjectPlacement.make(name: "Divano", group: .furniture, confidence: "Alta",
+            roomIndex: 0, center: .init(x: 2, z: 3), width: 2, depth: 1, angle: .pi / 2, height: 0.8)!
+        let sink = SurveyObjectPlacement.make(name: "Lavabo", group: .fixtures,
+            roomIndex: 0, center: .init(x: 1, z: 1), width: 0.6, depth: 0.4, angle: 0, height: 0.8)!
+        precondition(abs(furniture.outline[0].x1 - 2.5) < 0.0001)
+        precondition(abs(furniture.outline[0].z1 - 2) < 0.0001)
+        var withFurniture = first
+        withFurniture.furniture = [furniture, sink]
+        withFurniture.excludedFurniture = [sink.id]
+        let loadedFurniture = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(withFurniture))
+        let visible = try loadedFurniture.drawing(room: nil, excluding: loadedFurniture.excludedFurniture ?? [])
+        precondition(visible.furniture.map(\.id) == [furniture.id] && visible.dxf().contains("ARREDI"))
+        precondition(visible.furniture.first?.confidence == "Alta" && visible.furniture.first?.category == .furniture)
         let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
         let aligned = SurveySketch.snappedOffset(moving: [left], fixed: [left],
             offset: .init(x: 0.2, z: 0.28), spacing: 0.15)

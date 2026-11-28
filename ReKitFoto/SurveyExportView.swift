@@ -13,7 +13,7 @@ struct SurveyDetail: View {
     @State private var choosePlan = false
     @State private var sketchRoom = false
     @State private var room = -1
-    @State private var excluded: Set<UUID>
+
     @State private var sheet: Presentation?
     @State private var problem = ""
     @State private var status = ""
@@ -26,7 +26,7 @@ struct SurveyDetail: View {
         self.otherPlans = otherPlans
         self.onScan = onScan
         self.videoFolder = videoFolder
-        _excluded = State(initialValue: record.excludedFurniture ?? [])
+
     }
 
     private var availablePlans: [SurveyRecord] {
@@ -42,6 +42,16 @@ struct SurveyDetail: View {
         if let roomIndex, let rooms = record.rooms, rooms.indices.contains(roomIndex) { return rooms[roomIndex].areaM2 }
         return record.areaM2
     }
+    private var excluded: Set<UUID> { record.excludedFurniture ?? [] }
+
+    private var furnitureVisibility: Binding<Set<UUID>> {
+        Binding(get: { excluded }, set: { newValue in
+            var updated = record
+            updated.excludedFurniture = newValue
+            saveRecord(updated)
+        })
+    }
+
     private var localFurniture: [SurveyFurniture] {
         (record.furniture ?? []).filter { room < 0 || $0.roomIndex == room }
     }
@@ -76,7 +86,7 @@ struct SurveyDetail: View {
                     }
                 }
             }
-            SurveyFurnitureControls(furniture: localFurniture, excluded: $excluded)
+            SurveyFurnitureControls(furniture: localFurniture, excluded: furnitureVisibility)
             if let calibration = record.calibration {
                 Section("Scala DISTO") {
                     LabeledContent("Misura LiDAR", value: calibration.capturedMeters.formatted(.number.precision(.fractionLength(3))) + " m")
@@ -139,7 +149,6 @@ struct SurveyDetail: View {
                 SurveyPlanEditor(initial: record) { updated in
                     try saveEdits?(updated)
                     record = updated
-                    excluded = updated.excludedFurniture ?? []
                     sheet = nil
                 }
             case .video(let file): SurveyVideoView(file: file) { sheet = nil }
@@ -162,7 +171,7 @@ struct SurveyDetail: View {
     }
 
     private func saveRecord(_ updated: SurveyRecord) {
-        do { try saveEdits?(updated); record = updated; excluded = updated.excludedFurniture ?? [] }
+        do { try saveEdits?(updated); record = updated }
         catch { problem = error.localizedDescription }
     }
 
@@ -255,25 +264,37 @@ struct SurveyFurnitureControls: View {
 
     var body: some View {
         if !furniture.isEmpty {
-            Section("Arredi rilevati") {
-                Toggle("Mostra tutti", isOn: Binding(
-                    get: { furniture.allSatisfy { !excluded.contains($0.id) } },
-                    set: { shown in
-                        for item in furniture {
-                            if shown { excluded.remove(item.id) } else { excluded.insert(item.id) }
+            Section("Oggetti rilevati") {
+                LabeledContent("Visibili in pianta", value: "\(furniture.filter { !excluded.contains($0.id) }.count) / \(furniture.count)")
+                    .accessibilityIdentifier("surveyObjectCount")
+                ForEach(SurveyObjectGroup.allCases) { group in
+                    let items = furniture.filter { $0.category == group }
+                    if !items.isEmpty {
+                        Toggle("\(group.title) (\(items.count))", isOn: visibility(items))
+                            .accessibilityIdentifier("surveyGroup-\(group.rawValue)")
+                    }
+                }
+                DisclosureGroup("Scegli singoli oggetti") {
+                    ForEach(furniture) { item in
+                        Toggle(isOn: visibility([item])) {
+                            VStack(alignment: .leading) {
+                                Text(item.name)
+                                if let confidence = item.confidence {
+                                    Text("Affidabilità: " + confidence).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                         }
-                    }))
-                DisclosureGroup("Scegli gli arredi") {
-                    ForEach(furniture.indices, id: \.self) { index in
-                        let item = furniture[index]
-                        Toggle("\(item.name) \(index + 1)", isOn: Binding(get: { !excluded.contains(item.id) },
-                            set: { shown in
-                                if shown { excluded.remove(item.id) } else { excluded.insert(item.id) }
-                            }))
                     }
                 }
             }
         }
+    }
+
+    private func visibility(_ items: [SurveyFurniture]) -> Binding<Bool> {
+        Binding(get: { items.allSatisfy { !excluded.contains($0.id) } }, set: { shown in
+            let ids = Set(items.map(\.id))
+            excluded = shown ? excluded.subtracting(ids) : excluded.union(ids)
+        })
     }
 }
 
