@@ -60,6 +60,22 @@ import Foundation
         precondition(movingCorners == [rectangle[1], rectangle[2]])
         let bowTie = [rectangle[0], rectangle[2], rectangle[1], rectangle[3]]
         precondition((try? SurveySketch.room(bowTie, name: "Errore", project: project.id, planName: "P0")) == nil)
+        let scannedWall = SurveyWall(x1: 0, z1: 0, x2: 6, z2: 0)
+        let measuredSpan = SurveyWall(x1: 1, z1: 0.11, x2: 2.4, z2: 0.11)
+        let linked = SurveyOpeningDetection(span: measuredSpan, height: 2.1, floorOffset: 0.05, category: .window)
+        let curtain = SurveyOpeningDetection(span: measuredSpan, height: 1.1, floorOffset: 0.9, category: .window)
+        let doorDetection = SurveyOpeningDetection(span: measuredSpan, height: 2.1, floorOffset: 0, category: .door)
+        let placed = [linked, curtain, doorDetection].compactMap { $0.placed(in: [scannedWall]) }
+        precondition(placed.map(\.kind) == [.french, .window, .door])
+        precondition(placed.allSatisfy { abs($0.width - 1.4) < 0.0001 })
+        let shiftedWall = scannedWall.transformed(originZ: -0.4)
+        let shiftedCut = placed[0].symbol(in: [shiftedWall])?.cut
+        precondition(shiftedCut?.z1 == 0.4 && shiftedCut?.x1 == 1)
+        var movedOpening = placed[0]
+        movedOpening.offset = 2
+        movedOpening.wallIndex = 1
+        precondition(movedOpening.symbol(in: [scannedWall, shiftedWall])?.cut.x1 == 2)
+        precondition(movedOpening.symbol(in: [scannedWall, shiftedWall])?.cut.z1 == 0.4)
         let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
         let aligned = SurveySketch.snappedOffset(moving: [left], fixed: [left],
             offset: .init(x: 0.2, z: 0.28), spacing: 0.15)

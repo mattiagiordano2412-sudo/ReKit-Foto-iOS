@@ -39,11 +39,11 @@ struct RoomSurveysView: View {
                     Button {
                         appendTarget = nil; useGuided = false; scanning = true
                     } label: {
-                        Label("Scansione automatica LiDAR", systemImage: "cube")
+                        Label("Scansione LiDAR · Rileva aperture e arredi", systemImage: "cube")
                     }.accessibilityIdentifier("lidarSurvey")
                 }
                 Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
-                Text("Inquadra il pavimento e segna gli angoli. La pianta si aggiorna mentre rilevi.")
+                Text("Per inserire aperture e arredi in automatico, usa la scansione LiDAR. Puoi salvare anche il video.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
             ForEach(records) { record in
@@ -190,7 +190,9 @@ private struct SurveyReview: View {
                              openings: drawing.openings.map { $0.transformed(scale: factor) },
                              furniture: visibleFurniture,
                              reference: showReference ? index : nil,
-                             wallPicked: showReference ? { index = $0 } : nil).frame(height: 250)
+                             wallPicked: showReference ? { index = $0 } : nil,
+                             openingSymbols: draft.specifiedOpenings.compactMap { $0.symbol(in: draft.walls) }
+                                .flatMap(\.geometry).map { $0.transformed(scale: factor) }).frame(height: 250)
                 if let area = draft.area {
                     Text("Superficie stimata \((area * factor * factor).formatted(.number.precision(.fractionLength(2)))) m²")
                 } else {
@@ -198,6 +200,15 @@ private struct SurveyReview: View {
                 }
                 TextField("Nome del piano", text: $name)
                 Button("Salva bozza") { commit(asDraft: true) }.disabled(!canSave)
+                if !draft.specifiedOpenings.isEmpty {
+                    Section("Aperture rilevate") {
+                        ForEach(SurveyOpeningKind.allCases.filter { kind in
+                            draft.specifiedOpenings.contains { $0.kind == kind }
+                        }) { kind in
+                            LabeledContent(kind.rawValue, value: String(draft.specifiedOpenings.filter { $0.kind == kind }.count))
+                        }
+                    }
+                }
                 SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 if !draft.videos.isEmpty {
                     Label("\(draft.videos.count) video dei locali", systemImage: "video")
@@ -710,50 +721,49 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private func makeDraft(_ capture: CapturedRoom) -> SurveyDraft {
         let walls = capture.walls.map(segment).filter { $0.length.isFinite && $0.length >= 0.09 }
         let floorLevels = capture.walls.map { Double($0.transform.columns.3.y - $0.dimensions.y / 2) }.filter(\.isFinite).sorted()
-        let floor = floorLevels.isEmpty ? 0 : floorLevels[floorLevels.count / 2]
+        let floor = floorLevels.isEmpty ? nil : floorLevels[floorLevels.count / 2]
         var typed: [SurveyOpening] = []
-        var openings = capture.openings.map(segment).filter { $0.length.isFinite && $0.length >= 0.04 }
-        for (surfaces, kind) in [(capture.doors, SurveyOpeningKind.door), (capture.windows, SurveyOpeningKind.window)] {
+        var cuts: [SurveyWall] = []
+        for (surfaces, category) in [(capture.doors, SurveyOpeningDetection.Category.door), (capture.windows, .window)] {
             for surface in surfaces {
                 let line = segment(surface), height = Double(surface.dimensions.y)
                 guard line.length.isFinite, line.length >= 0.1, height.isFinite, height > 0 else { continue }
-                guard let best = matchingWall(for: line, in: walls) else { openings.append(line); continue }
-                let sill = Double(surface.transform.columns.3.y) - height / 2 - floor
-                let opening = SurveyOpening(wallIndex: best.index, kind: kind, offset: best.start,
-                                            width: best.end - best.start, height: height, sill: kind.glazed ? max(0, sill) : 0)
-                if let cut = opening.symbol(in: walls)?.cut {
-                    typed.append(opening)
-                    openings.append(cut)
-                } else { openings.append(line) }
+                let bottom = Double(surface.transform.columns.3.y) - height / 2
+                let detection = SurveyOpeningDetection(span: line, height: height,
+                                                       floorOffset: floor.map { bottom - $0 }, category: category)
+                guard let opening = detection.placed(in: walls), let cut = opening.symbol(in: walls)?.cut else {
+                    if !cuts.contains(where: { SurveyOpeningDetection.sameAperture($0, line) }) { cuts.append(line) }
+                    continue
+                }
+                if let index = typed.firstIndex(where: { old in
+                    old.wallIndex == opening.wallIndex && old.symbol(in: walls).map {
+                        SurveyOpeningDetection.sameAperture($0.cut, cut)
+                    } == true
+                }) {
+                    // A low, tall glazed surface provides a more specific classification than a door.
+                    if opening.kind == .french && typed[index].kind == .door {
+                        let old = typed[index].symbol(in: walls)?.cut
+                        if let old { cuts.removeAll { SurveyOpeningDetection.sameAperture($0, old) } }
+                        typed[index] = opening
+                        cuts.append(cut)
+                    }
+                    continue
+                }
+                typed.append(opening)
+                cuts.removeAll { SurveyOpeningDetection.sameAperture($0, cut) }
+                cuts.append(cut)
             }
+        }
+        for line in capture.openings.map(segment) where line.length.isFinite && line.length >= 0.04 {
+            if !cuts.contains(where: { SurveyOpeningDetection.sameAperture($0, line) }) { cuts.append(line) }
         }
         var area = closedArea(walls)
         if #available(iOS 17.0, *) {
             let measuredArea = capture.floors.reduce(0.0) { $0 + floorArea($1) }
             if measuredArea.isFinite, measuredArea > 0 { area = measuredArea }
         }
-        return SurveyDraft(walls: walls, openings: openings, area: area, method: "roomplan-lidar",
+        return SurveyDraft(walls: walls, openings: cuts, area: area, method: "roomplan-lidar",
                            furniture: capture.objects.compactMap(furniture), specifiedOpenings: typed)
-    }
-
-    private func matchingWall(for aperture: SurveyWall, in walls: [SurveyWall]) -> (index: Int, start: Double, end: Double)? {
-        var match: (index: Int, start: Double, end: Double)?
-        var closest = Double.infinity
-        let minWidth = aperture.length * 0.78
-        for (index, wall) in walls.enumerated() {
-            guard let limits = wall.openingInterval(aperture), limits.end - limits.start >= minWidth else { continue }
-            let relativeX = aperture.x1 - wall.x1
-            let relativeZ = aperture.z1 - wall.z1
-            let wallX = wall.x2 - wall.x1
-            let wallZ = wall.z2 - wall.z1
-            let cross = relativeX * wallZ - relativeZ * wallX
-            let distance = abs(cross) / wall.length
-            if distance < closest {
-                closest = distance
-                match = (index, limits.start, limits.end)
-            }
-        }
-        return match
     }
 
     @available(iOS 17.0, *)
@@ -786,7 +796,9 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             "table": "Tavolo", "sofa": "Divano", "chair": "Sedia", "fireplace": "Camino",
             "television": "Televisore", "stairs": "Scala"
         ]
-        return SurveyFurniture(id: UUID(), name: names[String(category)] ?? "Oggetto", roomIndex: 0, outline: outline)
+        let height = Double(object.dimensions.y)
+        return SurveyFurniture(id: UUID(), name: names[String(category)] ?? "Oggetto", roomIndex: 0,
+                               outline: outline, heightM: height.isFinite && height > 0 ? height : nil)
     }
 
     private func reportCaptureError(_ message: String) {

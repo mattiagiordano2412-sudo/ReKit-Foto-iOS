@@ -50,9 +50,11 @@ struct SurveyFurniture: Codable, Identifiable {
     let name: String
     var roomIndex: Int
     var outline: [SurveyWall]
+    var heightM: Double?
 
     func transformed(scale: Double = 1, originX: Double = 0, originZ: Double = 0) -> SurveyFurniture {
         var copy = self
+        copy.heightM = heightM.map { $0 * scale }
         copy.outline = outline.map { $0.transformed(scale: scale, originX: originX, originZ: originZ) }
         return copy
     }
@@ -257,8 +259,12 @@ struct SurveyDrawing {
                 point(wall.x1, wall.z1); point(wall.x2, wall.z2, 1)
             }
         }
-        lines(geometry.walls.flatMap { $0.cut(at: geometry.openings) }, layer: "MURI")
-        lines(geometry.openings.filter { opening in !symbols.contains { $0.cut.openingInterval(opening) != nil && abs($0.cut.length - opening.length) < 0.001 } }, layer: "APERTURE")
+        let generic = geometry.openings.filter { opening in
+            !symbols.contains { SurveyOpeningDetection.sameAperture($0.cut, opening) }
+        }
+        let cuts = generic + symbols.map(\.cut)
+        lines(geometry.walls.flatMap { $0.cut(at: cuts) }, layer: "MURI")
+        lines(generic, layer: "APERTURE")
         for symbol in symbols { lines(symbol.geometry, layer: symbol.layer) }
         lines(furniture.flatMap(\.outline), layer: "ARREDI")
         for label in labels {
@@ -465,5 +471,58 @@ extension SurveySketch {
                   (otherEnd($0, at: farAtEnd)?.distance(to: farAtStart) ?? 100) < 0.025
               }) else { return [end] }
         return [end, farAtEnd]
+    }
+}
+struct SurveyOpeningDetection {
+    enum Category { case door, window }
+    let span: SurveyWall
+    let height: Double
+    let floorOffset: Double?
+    let category: Category
+
+    func placed(in walls: [SurveyWall]) -> SurveyOpening? {
+        let length = span.length
+        guard length.isFinite, length >= 0.25, height.isFinite, (0.2...5).contains(height) else { return nil }
+        let threshold = 0.14
+        let vx = (span.x2 - span.x1) / length
+        let vz = (span.z2 - span.z1) / length
+        var best: (index: Int, score: Double, start: Double, end: Double)?
+        for (index, wall) in walls.enumerated() where wall.length.isFinite && wall.length > 0.1 {
+            let ux = (wall.x2 - wall.x1) / wall.length
+            let uz = (wall.z2 - wall.z1) / wall.length
+            guard abs(vx * uz - vz * ux) < 0.18 else { continue }
+            let ax = span.x1 - wall.x1, az = span.z1 - wall.z1
+            let bx = span.x2 - wall.x1, bz = span.z2 - wall.z1
+            let distance = max(abs(ax * uz - az * ux), abs(bx * uz - bz * ux))
+            guard distance <= threshold else { continue }
+            let a = ax * ux + az * uz, b = bx * ux + bz * uz
+            let start = max(0, min(a, b)), end = min(wall.length, max(a, b))
+            let coverage = (end - start) / length
+            guard coverage >= 0.78 else { continue }
+            let score = distance + max(0, 1 - coverage) * 0.2
+            if score < (best?.score ?? .infinity) { best = (index, score, start, end) }
+        }
+        guard let best else { return nil }
+        let sill = floorOffset.flatMap { $0.isFinite ? max(0, $0) : nil }
+        let kind: SurveyOpeningKind
+        switch category {
+        case .door: kind = .door
+        case .window:
+            kind = height >= 1.75 && sill.map { $0 <= 0.18 } == true ? .french : .window
+        }
+        return SurveyOpening(wallIndex: best.index, kind: kind, offset: best.start, width: best.end - best.start,
+                             height: height, sill: kind.glazed ? (sill ?? 0.9) : 0)
+    }
+
+    static func sameAperture(_ lhs: SurveyWall, _ rhs: SurveyWall) -> Bool {
+        let length = lhs.length
+        guard length > 0.1, rhs.length > 0.1 else { return false }
+        let ux = (lhs.x2 - lhs.x1) / length, uz = (lhs.z2 - lhs.z1) / length
+        let ax = rhs.x1 - lhs.x1, az = rhs.z1 - lhs.z1
+        let bx = rhs.x2 - lhs.x1, bz = rhs.z2 - lhs.z1
+        guard max(abs(ax * uz - az * ux), abs(bx * uz - bz * ux)) < 0.12 else { return false }
+        let a = ax * ux + az * uz, b = bx * ux + bz * uz
+        let overlap = min(length, max(a, b)) - max(0, min(a, b))
+        return overlap >= max(length, rhs.length) * 0.73
     }
 }

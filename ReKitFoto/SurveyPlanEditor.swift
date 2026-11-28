@@ -11,6 +11,7 @@ struct SurveyPlanEditor: View {
     @State private var selected = 0
     @State private var measure = ""
     @State private var endRotation = ""
+    @State private var wallOffset = ""
     @State private var cornerX = ""
     @State private var cornerZ = ""
     @State private var error = ""
@@ -50,6 +51,9 @@ struct SurveyPlanEditor: View {
                                  directMeasure = true
                              }, openingSymbols: symbols, draggingWalls: dragRoom ? activeRange : nil,
                              onDrag: dragRoom ? placeRoom : nil).frame(height: 260)
+                if !dragRoom, selectedWall != nil {
+                    Button("Modifica parete selezionata") { directMeasure = true }.accessibilityIdentifier("selectedWallOptions")
+                }
                 if let rooms = record.rooms, !rooms.isEmpty {
                     Toggle("Trascina il locale sulla pianta", isOn: $dragRoom)
                     if dragRoom {
@@ -71,6 +75,11 @@ struct SurveyPlanEditor: View {
                         DistoControls(connection: disto) { measure = String($0) }
                         Button("Applica alla parete", action: applyLength).accessibilityIdentifier("surveyApplyWallLength").disabled(measure.isEmpty)
                     }
+                    Section("Spostamento parete") {
+                        TextField("Spostamento perpendicolare (m)", text: $wallOffset).keyboardType(.numbersAndPunctuation)
+                            .accessibilityIdentifier("surveyWallOffset")
+                        Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
+                    }
                     Section("Angoli e spigoli") {
                         TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
                         Button("Applica angolo", action: applyAngle).disabled(endRotation.isEmpty)
@@ -84,7 +93,7 @@ struct SurveyPlanEditor: View {
                         }
                         ForEach(typed) { item in
                             Button { opening = item } label: {
-                                LabeledContent(item.kind.rawValue, value: "Parete \(item.wallIndex + 1) · \(item.width.formatted(.number.precision(.fractionLength(2)))) m")
+                                LabeledContent("Sposta o modifica " + item.kind.rawValue.lowercased(), value: "Parete \(item.wallIndex + 1) · \(item.width.formatted(.number.precision(.fractionLength(2)))) m")
                             }
                         }.onDelete(perform: deleteOpenings)
                     }
@@ -115,21 +124,25 @@ struct SurveyPlanEditor: View {
                         }
                         TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
                         DistoControls(connection: disto) { measure = String($0) }
-                        Button("Applica quota") {
-                            applyLength()
-                            if error.isEmpty { directMeasure = false }
-                        }.disabled(measure.isEmpty)
                         Button("Inserisci porta o finestra") {
                             directMeasure = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { startOpening() }
                         }
                         if !error.isEmpty { Text(error).foregroundStyle(.red) }
                     }.navigationTitle("Parete " + String(selected + 1))
-                        .toolbar { Button("Chiudi") { directMeasure = false } }
+                        .toolbar {
+                            ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { directMeasure = false } }
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("Applica quota") {
+                                    applyLength()
+                                    if error.isEmpty { directMeasure = false }
+                                }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
+                            }
+                        }
                 }
             }
             .sheet(item: $opening) { entry in
-                OpeningEditor(entry: entry, wallLength: record.walls[entry.wallIndex].length, save: addOpening)
+                OpeningEditor(entry: entry, walls: record.walls, save: addOpening)
             }
         }
     }
@@ -249,6 +262,17 @@ struct SurveyPlanEditor: View {
                         deltaZ: (wall.z2 - wall.z1) * (length / wall.length - 1), keepRectangle: true) { measure = "" }
     }
 
+    private func moveWall() {
+        guard let wall = selectedWall, wall.length > 0.09, let offset = number(wallOffset),
+              (-5...5).contains(offset), abs(offset) >= 0.005 else {
+            error = "Inserisci uno spostamento tra −5 e 5 m, diverso da zero."; return
+        }
+        let first = SurveyPoint(x: wall.x1, z: wall.z1)
+        let dx = -(wall.z2 - wall.z1) / wall.length * offset
+        let dz = (wall.x2 - wall.x1) / wall.length * offset
+        if moveEndpoint(wall, deltaX: dx, deltaZ: dz, additionalCorners: [first]) { wallOffset = "" }
+    }
+
     private func applyAngle() {
         guard let wall = selectedWall, let degrees = number(endRotation), (-180...180).contains(degrees) else {
             error = "Inserisci un angolo tra −180° e 180°."; return
@@ -268,12 +292,12 @@ struct SurveyPlanEditor: View {
     }
 
     @discardableResult
-    private func moveEndpoint(_ wall: SurveyWall, deltaX: Double, deltaZ: Double, keepRectangle: Bool = false) -> Bool {
+    private func moveEndpoint(_ wall: SurveyWall, deltaX: Double, deltaZ: Double, keepRectangle: Bool = false, additionalCorners: [SurveyPoint] = []) -> Bool {
         let range = record.rooms?.first { ($0.wallStart..<($0.wallStart + $0.wallCount)).contains(selected) }
             .map { $0.wallStart..<($0.wallStart + $0.wallCount) } ?? record.walls.indices
-        let movingCorners = keepRectangle
-            ? SurveySketch.rectangularOffsetCorners(wall: wall, within: Array(record.walls[range]))
-            : [SurveyPoint(x: wall.x2, z: wall.z2)]
+        let end = [SurveyPoint(x: wall.x2, z: wall.z2)]
+        let base = keepRectangle ? SurveySketch.rectangularOffsetCorners(wall: wall, within: Array(record.walls[range])) : end
+        let movingCorners = base + additionalCorners
         var updated = record.walls
         for i in range {
             if movingCorners.contains(where: { hypot(updated[i].x1 - $0.x, updated[i].z1 - $0.z) < 0.08 }) {
@@ -283,7 +307,10 @@ struct SurveyPlanEditor: View {
                 updated[i].x2 += deltaX; updated[i].z2 += deltaZ
             }
         }
+        let previousArea = closedArea(Array(record.walls[range]))
+        let nextArea = closedArea(Array(updated[range]))
         guard range.allSatisfy({ updated[$0].length >= 0.05 }),
+              previousArea == nil || (nextArea ?? 0) >= 0.10,
               typed.allSatisfy({ $0.symbol(in: updated) != nil }) else {
             error = "Con questa modifica una parete o un’apertura non rientra più nel contorno."
             return false
@@ -326,6 +353,7 @@ struct SurveyPlanEditor: View {
     private func closedArea(_ edges: [SurveyWall]) -> Double? {
         guard let initial = edges.first, edges.count >= 3 else { return nil }
         var remaining = Array(edges.dropFirst()), x = initial.x2, z = initial.z2
+        var ordered = [initial]
         var area = initial.x1 * z - x * initial.z1
         while !remaining.isEmpty {
             guard let index = remaining.firstIndex(where: {
@@ -334,10 +362,17 @@ struct SurveyPlanEditor: View {
             let edge = remaining.remove(at: index)
             let forward = hypot(edge.x1 - x, edge.z1 - z) < 0.10
             let nextX = forward ? edge.x2 : edge.x1, nextZ = forward ? edge.z2 : edge.z1
+            ordered.append(.init(x1: x, z1: z, x2: nextX, z2: nextZ))
             area += x * nextZ - nextX * z
-            x = nextX; z = nextZ
+            x = nextX
+            z = nextZ
         }
         guard hypot(x - initial.x1, z - initial.z1) < 0.10 else { return nil }
+        for i in ordered.indices {
+            for j in ordered.indices where j > i + 1 && !(i == 0 && j == ordered.count - 1) {
+                if SurveySketch.crosses(ordered[i], ordered[j]) { return nil }
+            }
+        }
         return abs(area) / 2
     }
 
@@ -364,6 +399,7 @@ struct SurveyPlanEditor: View {
         update { plan in
             if let replaced, let index = plan.openings.firstIndex(where: { sameCut($0, replaced) }) {
                 plan.openings[index] = cut
+                resetOpeningRanges(&plan)
             } else {
                 plan.openings.append(cut)
                 resetOpeningRanges(&plan)
@@ -455,17 +491,26 @@ struct SurveyPlanEditor: View {
 private struct OpeningEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var entry: SurveyOpening
-    let wallLength: Double
+    let walls: [SurveyWall]
     let save: (SurveyOpening) throws -> Void
+    private var wallLength: Double { walls.indices.contains(entry.wallIndex) ? walls[entry.wallIndex].length : 0 }
     @State private var error = ""
 
     var body: some View {
         NavigationStack {
             Form {
+                Picker("Parete di destinazione", selection: $entry.wallIndex) {
+                    ForEach(walls.indices, id: \.self) { index in
+                        Text("Parete \(index + 1) · \(walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
+                    }
+                }
+                .onChange(of: entry.wallIndex) { _ in
+                    entry.offset = max(0, min(entry.offset, wallLength - entry.width))
+                }
                 Picker("Tipo", selection: $entry.kind) {
                     ForEach(SurveyOpeningKind.allCases) { Text($0.rawValue).tag($0) }
                 }
-                dimension("Distanza dall’inizio parete (m)", value: $entry.offset)
+                dimension("Posizione dall’inizio parete (m)", value: $entry.offset)
                 dimension("Larghezza (m)", value: $entry.width)
                 dimension("Altezza (m)", value: $entry.height)
                 if entry.kind.glazed { dimension("Quota davanzale o soglia (m)", value: $entry.sill) }

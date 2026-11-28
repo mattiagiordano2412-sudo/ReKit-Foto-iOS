@@ -130,7 +130,7 @@ struct SurveyDetail: View {
             switch presentation {
             case .model:
                 NavigationStack {
-                    SurveyModelView(record: record, room: roomIndex)
+                    SurveyModelView(record: record, room: roomIndex, excluding: excluded)
                         .navigationTitle("Modello 3D")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar { Button("Chiudi") { sheet = nil } }
@@ -343,6 +343,7 @@ struct SurveyDocumentPicker: UIViewControllerRepresentable {
 private struct SurveyModelView: UIViewRepresentable {
     let record: SurveyRecord
     let room: Int?
+    let excluding: Set<UUID>
 
     func makeUIView(context: Context) -> SCNView {
         let preview = SCNView()
@@ -402,6 +403,21 @@ private struct SurveyModelView: UIViewRepresentable {
                 addWall(wall, bottom: 0, top: 2.7, depth: 0.15, color: .systemGray5)
             }
         }
+        let furniture = (record.furniture ?? []).filter { !excluding.contains($0.id) && (room == nil || room == $0.roomIndex) }
+        for item in furniture {
+            guard item.outline.count == 4, let front = item.outline.first,
+                  front.length > 0.01, item.outline[1].length > 0.01 else { continue }
+            let geometry = SCNBox(width: front.length, height: item.heightM ?? 0.8,
+                                  length: item.outline[1].length, chamferRadius: 0.015)
+            geometry.firstMaterial?.diffuse.contents = UIColor(red: 0.61, green: 0.72, blue: 0.74, alpha: 1)
+            let node = SCNNode(geometry: geometry)
+            let x = item.outline.reduce(0.0) { $0 + $1.x1 } / 4
+            let z = item.outline.reduce(0.0) { $0 + $1.z1 } / 4
+            node.position = SCNVector3(x, (item.heightM ?? 0.8) / 2, z)
+            node.eulerAngles.y = Float(-atan2(front.z2 - front.z1, front.x2 - front.x1))
+            node.name = item.name
+            scene.rootNode.addChildNode(node)
+        }
         let xs = walls.flatMap { [$0.x1, $0.x2] }, zs = walls.flatMap { [$0.z1, $0.z2] }
         let loX = xs.min() ?? 0, hiX = xs.max() ?? 1, loZ = zs.min() ?? 0, hiZ = zs.max() ?? 1
         let x = (loX + hiX) / 2, z = (loZ + hiZ) / 2
@@ -412,6 +428,8 @@ private struct SurveyModelView: UIViewRepresentable {
         scene.rootNode.addChildNode(SCNNode(geometry: floor))
         let camera = SCNNode()
         camera.camera = SCNCamera()
+        camera.camera?.projectionDirection = .horizontal
+        camera.camera?.fieldOfView = 43
         camera.camera?.zFar = max(100, span * 8)
         camera.position = SCNVector3(x + span * 0.9, span * 1.1 + 2, z + span * 1.05)
         camera.look(at: SCNVector3(x, 0.8, z))

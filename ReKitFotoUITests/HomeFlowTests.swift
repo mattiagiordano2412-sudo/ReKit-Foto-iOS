@@ -101,12 +101,16 @@ final class HomeFlowTests: XCTestCase {
         let edit = app.buttons["editPlan"]
         reveal(edit, in: app)
         edit.tap()
+        let options = app.buttons["selectedWallOptions"]
+        XCTAssertTrue(options.waitForExistence(timeout: 6))
+        options.tap()
+        XCTAssertTrue(app.navigationBars["Parete 1"].waitForExistence(timeout: 6))
         let length = app.textFields["surveyWallLength"]
         reveal(length, in: app)
         length.tap()
         length.typeText("5")
-        let apply = app.buttons["surveyApplyWallLength"]
-        reveal(apply, in: app)
+        let apply = app.buttons["wallOptionsApply"]
+        XCTAssertTrue(apply.isEnabled)
         apply.tap()
         app.buttons["Salva"].tap()
         let resized = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 15")).firstMatch
@@ -144,7 +148,7 @@ final class HomeFlowTests: XCTestCase {
         app.swipeDown()
         app.swipeDown()
         for _ in 0..<7 where !element.isHittable { app.swipeUp() }
-        XCTAssertTrue(element.isHittable, element.identifier)
+        XCTAssertTrue(element.isHittable, "Controllo non raggiungibile")
     }
 
     @MainActor
