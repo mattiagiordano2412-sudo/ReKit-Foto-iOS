@@ -143,7 +143,7 @@ final class HomeFlowTests: XCTestCase {
         let scan = app.buttons["surveyScanFixture"]
         XCTAssertTrue(scan.waitForExistence(timeout: 6))
         scan.tap()
-        XCTAssertTrue(app.navigationBars["Verifica pianta del piano"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.buttons["commitScan"].waitForExistence(timeout: 8), app.debugDescription)
         let count = app.staticTexts["surveyObjectCount"]
         XCTAssertTrue(count.waitForExistence(timeout: 6))
         XCTAssertEqual(count.label, "2 / 2 visibili in pianta")

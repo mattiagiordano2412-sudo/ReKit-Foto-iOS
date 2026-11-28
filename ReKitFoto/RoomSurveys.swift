@@ -10,17 +10,20 @@ struct RoomSurveysView: View {
     let projectId: String
     let roomName: String
     @State private var records: [SurveyRecord] = []
-    @State private var scanning = false
-    #if DEBUG && targetEnvironment(simulator)
-    @State private var useSampleScan = false
-    #endif
-    @State private var useGuided = true
+    private enum CaptureMode: String, Identifiable {
+        case guided, lidar
+        #if DEBUG && targetEnvironment(simulator)
+        case sample
+        #endif
+        var id: Self { self }
+    }
+
+    @State private var capture: CaptureMode?
     @State private var recordVideos = false
     @State private var sketch = false
     @State private var newlySaved: SurveyRecord?
-    @State private var draft: SurveyDraft?
-    @State private var completedPlan: SurveyRecord?
     @State private var appendTarget: SurveyRecord?
+    @State private var pendingCaptureError: String?
     @State private var problem = ""
 
     private var folder: URL {
@@ -34,13 +37,13 @@ struct RoomSurveysView: View {
                     Label("Disegna un locale in pianta", systemImage: "square.dashed")
                 }.accessibilityIdentifier("drawRoom")
                 Button {
-                    appendTarget = nil; useGuided = true; scanning = true
+                    appendTarget = nil; capture = .guided
                 } label: {
                     Label("Scansiona la casa · Segna gli angoli", systemImage: "viewfinder")
                 }.accessibilityIdentifier("guidedSurvey")
                 if SurveyCameraController.canScanAutomatically {
                     Button {
-                        appendTarget = nil; useGuided = false; scanning = true
+                        appendTarget = nil; capture = .lidar
                     } label: {
                         Label("Scansione LiDAR · Rileva aperture e arredi", systemImage: "cube")
                     }.accessibilityIdentifier("lidarSurvey")
@@ -48,8 +51,7 @@ struct RoomSurveysView: View {
                 #if DEBUG && targetEnvironment(simulator)
                 if ProcessInfo.processInfo.environment["REKIT_UI_FIXTURE"] == "scan" {
                     Button("Verifica scansione campione") {
-                        useSampleScan = true
-                        scanning = true
+                        capture = .sample
                     }.accessibilityIdentifier("surveyScanFixture")
                 }
                 #endif
@@ -74,62 +76,36 @@ struct RoomSurveysView: View {
         .navigationDestination(isPresented: Binding(get: { newlySaved != nil }, set: { if !$0 { newlySaved = nil } })) {
             if let newlySaved { detail(newlySaved) }
         }
-        .fullScreenCover(isPresented: $scanning, onDismiss: finishPresentation) {
-            if let completedPlan {
-                NavigationStack {
-                    detail(completedPlan, canScan: false).toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Chiudi") { scanning = false }.accessibilityIdentifier("closeSavedScan")
-                        }
-                    }
-                }
-            } else if let draft {
-                SurveyReview(draft: draft, projectId: projectId) { record in
+        .fullScreenCover(item: $capture, onDismiss: finishPresentation) { mode in
+            SurveyCaptureFlow(firstRoomName: roomName, projectId: projectId, recordVideos: recordVideos,
+                useGuided: mode == .guided, initialDraft: initialDraft(mode), save: { record, draft in
                     var destination = appendTarget?.appending(record, includeVideos: true) ?? record
                     if record.isDraft == true { destination.isDraft = true }
                     try save(destination, from: draft)
-                    discardDraft()
-                    completedPlan = destination
-                } cancel: { discardDraft(); scanning = false }
-            } else {
-                scannerContent
-            }
+                    return destination
+                }, detail: { detail($0, canScan: false) }, close: { capture = nil }, failed: {
+                    pendingCaptureError = $0.localizedDescription
+                    capture = nil
+                })
         }
         .alert("Disegna rilievo", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
     }
 
-    @ViewBuilder private var scannerContent: some View {
+    private func initialDraft(_ mode: CaptureMode) -> SurveyDraft? {
         #if DEBUG && targetEnvironment(simulator)
-        if useSampleScan {
-            Color.clear.task { draft = Self.simulatedScan() }
-        } else {
-            nativeScanner
-        }
-        #else
-        nativeScanner
+        if mode == .sample { return Self.simulatedScan() }
         #endif
-    }
-
-    private var nativeScanner: some View {
-        NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
-            switch outcome {
-            case .success(let measured): draft = measured
-            case .failure(let error):
-                scanning = false
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { problem = error.localizedDescription }
-            }
-        } cancelled: { scanning = false }.ignoresSafeArea()
+        return nil
     }
 
     private func finishPresentation() {
-        discardDraft()
-        completedPlan = nil
         appendTarget = nil
-        #if DEBUG && targetEnvironment(simulator)
-        useSampleScan = false
-        #endif
+        if let pendingCaptureError {
+            problem = pendingCaptureError
+            self.pendingCaptureError = nil
+        }
         reload()
     }
 
@@ -158,8 +134,7 @@ struct RoomSurveysView: View {
         SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord,
                      otherPlans: records.filter { $0.id != record.id }, onScan: canScan ? { target in
                          appendTarget = target
-                         useGuided = true
-                         scanning = true
+                         capture = SurveyCameraController.canScanAutomatically ? .lidar : .guided
                      } : nil)
     }
 
@@ -191,13 +166,7 @@ struct RoomSurveysView: View {
     private func saveEditedRecord(_ record: SurveyRecord) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try JSONEncoder().encode(record).write(to: folder.appendingPathComponent(record.id + ".json"), options: .atomic)
-        if completedPlan?.id == record.id { completedPlan = record }
         reload()
-    }
-
-    private func discardDraft() {
-        if let temporaryFolder = draft?.temporaryVideoFolder { try? FileManager.default.removeItem(at: temporaryFolder) }
-        draft = nil
     }
 
     private func reload() {
@@ -210,6 +179,67 @@ struct RoomSurveysView: View {
             guard let bytes = try? Data(contentsOf: $0) else { return nil }
             return try? JSONDecoder().decode(SurveyRecord.self, from: bytes)
         }
+    }
+}
+
+private struct SurveyCaptureFlow<Detail: View>: View {
+    @State private var draft: SurveyDraft?
+    @State private var completedPlan: SurveyRecord?
+    let firstRoomName: String
+    let projectId: String
+    let recordVideos: Bool
+    let useGuided: Bool
+    let save: (SurveyRecord, SurveyDraft) throws -> SurveyRecord
+    let detail: (SurveyRecord) -> Detail
+    let close: () -> Void
+    let failed: (Error) -> Void
+
+    init(firstRoomName: String, projectId: String, recordVideos: Bool, useGuided: Bool, initialDraft: SurveyDraft?,
+         save: @escaping (SurveyRecord, SurveyDraft) throws -> SurveyRecord, detail: @escaping (SurveyRecord) -> Detail,
+         close: @escaping () -> Void, failed: @escaping (Error) -> Void) {
+        self.firstRoomName = firstRoomName
+        self.projectId = projectId
+        self.recordVideos = recordVideos
+        self.useGuided = useGuided
+        self.save = save
+        self.detail = detail
+        self.close = close
+        self.failed = failed
+        _draft = State(initialValue: initialDraft)
+    }
+
+    var body: some View {
+        ZStack {
+            if let completedPlan {
+                NavigationStack {
+                    detail(completedPlan).toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Chiudi", action: close).accessibilityIdentifier("closeSavedScan")
+                        }
+                    }
+                }
+            } else if let draft {
+                SurveyReview(draft: draft, projectId: projectId) { record in
+                    completedPlan = try save(record, draft)
+                    discardDraft()
+                } cancel: {
+                    discardDraft()
+                    close()
+                }
+            } else {
+                NativeRoomScanner(firstRoomName: firstRoomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
+                    switch outcome {
+                    case .success(let measured): draft = measured
+                    case .failure(let error): failed(error)
+                    }
+                } cancelled: { close() }.ignoresSafeArea()
+            }
+        }.onDisappear(perform: discardDraft)
+    }
+
+    private func discardDraft() {
+        if let temporaryFolder = draft?.temporaryVideoFolder { try? FileManager.default.removeItem(at: temporaryFolder) }
+        draft = nil
     }
 }
 
