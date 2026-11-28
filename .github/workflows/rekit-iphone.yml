@@ -46,6 +46,7 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" = it.rekit.foto
           xcrun lipo "$app/$executable" -verify_arch arm64
           test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$info")" = iphoneos
+          cmp "ReKitFoto/ReKit-Foto-verticale-anelli-circolari.mp4" "$app/ReKit-Foto-verticale-anelli-circolari.mp4"
           mkdir -p "$RUNNER_TEMP/package/Payload" "$GITHUB_WORKSPACE/artifacts"
           ditto "$app" "$RUNNER_TEMP/package/Payload/ReKitFoto.app"
           ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-$version.ipa"
