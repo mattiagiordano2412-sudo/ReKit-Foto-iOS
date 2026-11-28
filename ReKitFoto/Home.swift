@@ -8,7 +8,17 @@ import UniformTypeIdentifiers
 let rekitBlue = Color(red: 0, green: 0.427, blue: 0.553)
 
 struct Home: View {
-    private let archive = PhotoArchive(root: URL.applicationSupportDirectory.appendingPathComponent("ReKitFoto", isDirectory: true))
+    private let archive = PhotoArchive(root: Home.archiveFolder)
+    private static let archiveFolder: URL = {
+        let base = URL.applicationSupportDirectory
+        #if DEBUG && targetEnvironment(simulator)
+        if let session = ProcessInfo.processInfo.environment["REKIT_UI_SESSION"],
+           let uuid = UUID(uuidString: session) {
+            return base.appendingPathComponent("ReKit-UI-" + uuid.uuidString, isDirectory: true)
+        }
+        #endif
+        return base.appendingPathComponent("ReKitFoto", isDirectory: true)
+    }()
     @AppStorage("rekitProject") private var projectId = ""
     @Environment(\.scenePhase) private var scenePhase
     @State private var projects: [Project] = []
@@ -107,7 +117,14 @@ struct Home: View {
                 }
             }
             .tint(rekitBlue)
-            .onAppear(perform: reload)
+            .onAppear {
+                #if DEBUG && targetEnvironment(simulator)
+                if ProcessInfo.processInfo.environment["REKIT_UI_FIXTURE"] == "catalog" {
+                    try? prepareSimulatorFixture()
+                }
+                #endif
+                reload()
+            }
             .onChange(of: projectId) { _ in
                 roomId = ""; workId = ""; demolition = false
                 reloadProject()
@@ -149,8 +166,8 @@ struct Home: View {
                 }.labelsHidden().pickerStyle(.menu).frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 7).frame(minHeight: 48).background(paper, in: RoundedRectangle(cornerRadius: 12))
             }
-            action(project == nil ? "Apri il tuo catalogo ReKit" : "Apri catalogo da Drive o File") { selectFile(.catalog) }
-            action("Cantieri in corso · seleziona") { sheet = .projects }.disabled(projects.isEmpty)
+            action(project == nil ? "Apri il tuo catalogo ReKit" : "Apri catalogo da Drive o File") { selectFile(.catalog) }.accessibilityIdentifier("importCatalog")
+            action("Cantieri in corso · seleziona") { sheet = .projects }.accessibilityIdentifier("chooseProject").disabled(projects.isEmpty)
             GeometryReader { bounds in
                 if let cover {
                     Image(uiImage: cover).resizable().scaledToFill()
@@ -161,7 +178,7 @@ struct Home: View {
                 }
             }.frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 14))
             action("Imposta anteprima cantiere") { selectFile(.cover(projectId)) }.disabled(project == nil)
-            action("Mostra foto caricate") { sheet = .archive }.disabled(project == nil)
+            action("Mostra foto caricate") { sheet = .archive }.accessibilityIdentifier("photoArchive").disabled(project == nil)
             action("Disegna rilievo", primary: true) { openSurvey = true }
                 .accessibilityIdentifier("drawSurvey")
             if project?.isLocal == true {
@@ -208,19 +225,19 @@ struct Home: View {
                                      : "Registrazione in corso…").font(.footnote).foregroundStyle(.secondary)
                 action("Ascolta o rinomina note vocali") { sheet = .voices }.disabled(voices.isEmpty || recorder != nil)
             }
-            action("Scatta foto", primary: true) { sheet = .camera }.disabled(recorder != nil)
+            action("Scatta foto", primary: true) { sheet = .camera }.accessibilityIdentifier("takePhoto").disabled(recorder != nil)
             PhotosPicker(selection: $gallery, maxSelectionCount: 30, matching: .images) {
                 control("Scegli dalla galleria")
-            }.buttonStyle(.plain).disabled(recorder != nil)
-            action("Scegli foto da Drive o File") { selectFile(.photos) }.disabled(recorder != nil)
+            }.buttonStyle(.plain).accessibilityIdentifier("photoGallery").disabled(recorder != nil)
+            action("Scegli foto da Drive o File") { selectFile(.photos) }.accessibilityIdentifier("photoFiles").disabled(recorder != nil)
         }.disabled(project == nil || busy)
     }
 
     private var deliveryCard: some View {
         card("Esportazione") {
-            action("Condividi ZIP") { sheet = .chooseExport(false) }
-            action("Salva ZIP in una cartella") { sheet = .chooseExport(true) }
-            action("Collega cartella Revit") { sendAfterLink = false; pendingPhotoSelection = nil; selectFile(.folder) }
+            action("Condividi ZIP") { sheet = .chooseExport(false) }.accessibilityIdentifier("shareArchive")
+            action("Salva ZIP in una cartella") { sheet = .chooseExport(true) }.accessibilityIdentifier("saveArchive")
+            action("Collega cartella Revit") { sendAfterLink = false; pendingPhotoSelection = nil; selectFile(.folder) }.accessibilityIdentifier("linkRevitFolder")
         }.disabled(project == nil || busy || recorder != nil)
     }
 
@@ -308,6 +325,28 @@ struct Home: View {
         sheet = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: next)
     }
+
+    #if DEBUG && targetEnvironment(simulator)
+    private func prepareSimulatorFixture() throws {
+        let root = archive.root
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let file = root.appendingPathComponent("sample.json")
+        guard !FileManager.default.fileExists(atPath: file.path) else { return }
+        let bytes = Data("""
+        {"version":1,"projectId":"revit-fixture","projectName":"Casa di prova","rooms":[{"id":"bagno","name":"Bagno","level":"P0","phase":"Progetto"}],"works":[]}
+        """.utf8)
+        try bytes.write(to: file)
+        let imported = try archive.importCatalog(from: file)
+        projectId = imported.id
+        guard let image = UIImage(named: "rekit_home_logo"), let photo = image.jpegData(compressionQuality: 0.7) else { return }
+        let id = UUID().uuidString.lowercased()
+        let capture = Capture(id: id, projectId: imported.id, capturedAt: "2026-11-28T15:00:00Z",
+                              roomId: "bagno", room: "Bagno", roomLevel: "P0", stage: "Durante", note: "Foto di prova",
+                              workId: "", workGroup: "", workNumber: "", workCode: "", work: "Documentazione generale",
+                              image: "photos/" + id + ".jpg")
+        try archive.add(capture, jpeg: photo)
+    }
+    #endif
 
     private func reload() {
         projects = archive.projects()

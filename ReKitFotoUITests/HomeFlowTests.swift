@@ -1,0 +1,106 @@
+import XCTest
+
+final class HomeFlowTests: XCTestCase {
+    override func setUpWithError() throws {
+        continueAfterFailure = false
+    }
+
+    @MainActor
+    func testFreshInstallCanOpenGuidedSurveyWithoutCatalog() {
+        let app = launch()
+        let survey = app.buttons["drawSurvey"]
+        XCTAssertTrue(survey.waitForExistence(timeout: 15))
+        XCTAssertTrue(survey.isEnabled)
+        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label BEGINSWITH %@", "Cantiere locale sul telefono")).firstMatch.exists)
+        attachScreenshot(app, name: "Cantiere locale")
+        survey.tap()
+        let guided = app.buttons["guidedSurvey"]
+        XCTAssertTrue(guided.waitForExistence(timeout: 5))
+        XCTAssertTrue(guided.isEnabled)
+        let video = app.switches["surveyVideo"]
+        XCTAssertTrue(video.exists)
+        XCTAssertEqual(video.value as? String, "1")
+        video.tap()
+        XCTAssertEqual(video.value as? String, "0")
+        video.tap()
+        XCTAssertEqual(video.value as? String, "1")
+        attachScreenshot(app, name: "Disegna rilievo")
+        guided.tap()
+        XCTAssertTrue(app.buttons["Esci"].waitForExistence(timeout: 5))
+        let unsupported = app.staticTexts["La fotocamera AR richiede un iPhone compatibile."]
+        let start = app.buttons["startRoomRecording"]
+        XCTAssertTrue(unsupported.exists || start.exists)
+        app.buttons["Esci"].tap()
+        XCTAssertTrue(guided.waitForExistence(timeout: 5))
+    }
+
+    @MainActor
+    func testCatalogEnablesArchiveAndPhotoCommands() {
+        let app = launch(withCatalog: true)
+        XCTAssertTrue(app.buttons["drawSurvey"].waitForExistence(timeout: 15))
+        XCTAssertTrue(app.buttons["chooseProject"].isEnabled)
+        app.buttons["chooseProject"].tap()
+        XCTAssertTrue(app.staticTexts["Casa di prova"].waitForExistence(timeout: 5))
+        app.buttons["Chiudi"].tap()
+        app.buttons["photoArchive"].tap()
+        XCTAssertTrue(app.navigationBars["Foto archiviate"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Foto di prova"].exists)
+        app.buttons["Seleziona tutte"].tap()
+        XCTAssertTrue(app.buttons["Invia selezionate"].isEnabled)
+        attachScreenshot(app, name: "Archivio foto")
+        app.buttons["Chiudi"].tap()
+        for name in ["takePhoto", "photoGallery", "photoFiles", "shareArchive", "saveArchive", "linkRevitFolder"] {
+            let control = app.buttons[name]
+            reveal(control, in: app)
+            XCTAssertTrue(control.isEnabled, name)
+        }
+        let export = app.buttons["shareArchive"]
+        reveal(export, in: app)
+        export.tap()
+        XCTAssertTrue(app.navigationBars["Foto da esportare"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Esporta"].isEnabled)
+        app.buttons["Esporta"].tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", "ReKit-Foto")).firstMatch.waitForExistence(timeout: 10))
+        attachScreenshot(app, name: "Condivisione ZIP")
+    }
+
+    @MainActor
+    func testCatalogButtonPresentsFilesPicker() {
+        let app = launch()
+        let button = app.buttons["importCatalog"]
+        XCTAssertTrue(button.waitForExistence(timeout: 15))
+        button.tap()
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["Cancel", "Annulla"])).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 8))
+        attachScreenshot(app, name: "Apri catalogo")
+        cancel.tap()
+        XCTAssertTrue(app.buttons["drawSurvey"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["drawSurvey"].isEnabled)
+    }
+
+    @MainActor
+    private func launch(withCatalog: Bool = false) -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchEnvironment["REKIT_UI_SESSION"] = UUID().uuidString
+        if withCatalog { app.launchEnvironment["REKIT_UI_FIXTURE"] = "catalog" }
+        app.launch()
+        return app
+    }
+
+    @MainActor
+    private func reveal(_ element: XCUIElement, in app: XCUIApplication) {
+        if element.isHittable { return }
+        app.swipeDown()
+        app.swipeDown()
+        for _ in 0..<7 where !element.isHittable { app.swipeUp() }
+        XCTAssertTrue(element.isHittable, element.identifier)
+    }
+
+    @MainActor
+    private func attachScreenshot(_ app: XCUIApplication, name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}
