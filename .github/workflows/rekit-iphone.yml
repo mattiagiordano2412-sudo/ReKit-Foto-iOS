@@ -3,7 +3,7 @@ name: ReKit Foto iPhone IPA
 on:
   workflow_dispatch:
   push:
-    branches: [main, rekit-iphone-build]
+    branches: [rekit-iphone-build-macos26]
     paths:
       - '.github/workflows/rekit-iphone.yml'
       - 'ReKitFoto/**'
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +61,7 @@ jobs:
           retention-days: 14
 
   simulator:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 14
     steps:
       - uses: actions/checkout@v4
