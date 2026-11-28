@@ -1,6 +1,8 @@
 import SwiftUI
 import PhotosUI
 import UIKit
+import PDFKit
+import UniformTypeIdentifiers
 
 struct SurveyPlanEditor: View {
     @Environment(\.dismiss) private var dismiss
@@ -20,6 +22,10 @@ struct SurveyPlanEditor: View {
     @State private var thickness = "0,15"
     @State private var showMove = false
     @State private var roomIndex = 0
+    @State private var dragRoom = false
+    @State private var directMeasure = false
+    @State private var height = ""
+    @State private var wallThickness = ""
     @StateObject private var disto = DistoConnection()
     let save: (SurveyRecord) throws -> Void
 
@@ -37,8 +43,23 @@ struct SurveyPlanEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                SurveyCanvas(walls: record.walls, openings: record.openings, reference: selected,
-                             wallPicked: { selected = $0 }, openingSymbols: symbols).frame(height: 240)
+                SurveyCanvas(walls: record.walls, openings: record.openings, reference: dragRoom ? nil : selected,
+                             wallPicked: { index in
+                                 selected = index
+                                 measure = ""
+                                 directMeasure = true
+                             }, openingSymbols: symbols, draggingWalls: dragRoom ? activeRange : nil,
+                             onDrag: dragRoom ? placeRoom : nil).frame(height: 260)
+                if let rooms = record.rooms, !rooms.isEmpty {
+                    Toggle("Trascina il locale sulla pianta", isOn: $dragRoom)
+                    if dragRoom {
+                        Picker("Locale da spostare", selection: $roomIndex) {
+                            ForEach(rooms.indices, id: \.self) { Text(rooms[$0].name).tag($0) }
+                        }
+                        Text("Avvicina il locale a una parete parallela per agganciarlo.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
                 if !record.walls.isEmpty {
                     Section("Quote DISTO") {
                         Picker("Parete", selection: $selected) {
@@ -59,8 +80,7 @@ struct SurveyPlanEditor: View {
                     }
                     Section("Porte e finestre") {
                         Button("Aggiungi apertura sulla parete \(selected + 1)") {
-                            guard let wall = selectedWall else { return }
-                            opening = SurveyOpening(wallIndex: selected, offset: max(0, (wall.length - 0.8) / 2), width: min(0.8, wall.length))
+                            startOpening()
                         }
                         ForEach(typed) { item in
                             Button { opening = item } label: {
@@ -87,10 +107,69 @@ struct SurveyPlanEditor: View {
                 }
             }
             .onDisappear { disto.stop() }
+            .sheet(isPresented: $directMeasure) {
+                NavigationStack {
+                    Form {
+                        if let selectedWall {
+                            LabeledContent("Misura attuale", value: selectedWall.length.formatted(.number.precision(.fractionLength(3))) + " m")
+                        }
+                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
+                        DistoControls(connection: disto) { measure = String($0) }
+                        Button("Applica quota") {
+                            applyLength()
+                            if error.isEmpty { directMeasure = false }
+                        }.disabled(measure.isEmpty)
+                        Button("Inserisci porta o finestra") {
+                            directMeasure = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { startOpening() }
+                        }
+                        if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                    }.navigationTitle("Parete " + String(selected + 1))
+                        .toolbar { Button("Chiudi") { directMeasure = false } }
+                }
+            }
             .sheet(item: $opening) { entry in
                 OpeningEditor(entry: entry, wallLength: record.walls[entry.wallIndex].length, save: addOpening)
             }
         }
+    }
+
+    private func updateRoomDimensions() {
+        guard let rooms = record.rooms, rooms.indices.contains(roomIndex) else { return }
+        let h = height.isEmpty ? (rooms[roomIndex].heightM ?? 2.7) : number(height)
+        let t = wallThickness.isEmpty ? (rooms[roomIndex].wallThicknessM ?? 0.15) : number(wallThickness)
+        guard let h, let t, (0.5...15).contains(h), (0.03...1.5).contains(t) else {
+            error = "Controlla l’altezza e lo spessore dei muri, in metri."
+            return
+        }
+        update(clearMerged: false) {
+            $0.rooms?[roomIndex].heightM = h
+            $0.rooms?[roomIndex].wallThicknessM = t
+        }
+        height = ""
+        wallThickness = ""
+    }
+
+    private func startOpening() {
+        guard let wall = selectedWall else { return }
+        let width = min(0.8, wall.length)
+        opening = SurveyOpening(wallIndex: selected, offset: (wall.length - width) / 2, width: width)
+    }
+
+    private var activeRange: Range<Int>? {
+        guard let rooms = record.rooms, rooms.indices.contains(roomIndex) else { return nil }
+        let room = rooms[roomIndex]
+        guard room.wallStart >= 0, room.wallCount > 0, room.wallStart + room.wallCount <= record.walls.count else { return nil }
+        return room.wallStart..<(room.wallStart + room.wallCount)
+    }
+
+    private func placeRoom(_ offset: SurveyPoint) {
+        guard let local = activeRange else { return }
+        let moving = Array(record.walls[local])
+        let fixed = record.walls.enumerated().filter { !local.contains($0.offset) }.map(\.element)
+        let spacing = min(1, max(0, number(thickness) ?? 0.15))
+        let snapped = SurveySketch.snappedOffset(moving: moving, fixed: fixed, offset: offset, spacing: spacing)
+        transformRoom(angle: 0, from: (0, 0), to: (snapped.x, snapped.z))
     }
 
     private var roomsSection: some View {
@@ -101,6 +180,11 @@ struct SurveyPlanEditor: View {
                 }
                 if rooms.indices.contains(roomIndex) {
                     rai(rooms[roomIndex])
+                    Label("Altezza e spessore per l’anteprima 3D", systemImage: "cube")
+                    TextField("Altezza (m)", text: $height).keyboardType(.decimalPad)
+                    TextField("Spessore muri (m)", text: $wallThickness).keyboardType(.decimalPad)
+                    Button("Applica al locale", action: updateRoomDimensions)
+                        .disabled(height.isEmpty && wallThickness.isEmpty)
                     Picker("Rapporto minimo RAI", selection: Binding(
                         get: { record.rooms?[roomIndex].raiTarget ?? 8 },
                         set: { value in
@@ -226,7 +310,8 @@ struct SurveyPlanEditor: View {
                 plan.rooms = rooms.map { room in
                     guard range.contains(room.wallStart), let area = closedArea(Array(updated[room.wallStart..<(room.wallStart + room.wallCount)])) else { return room }
                     return SurveySpace(name: room.name, wallStart: room.wallStart, wallCount: room.wallCount,
-                                       method: room.method, areaM2: area, openingStart: room.openingStart, openingCount: room.openingCount, raiTarget: room.raiTarget)
+                                       method: room.method, areaM2: area, openingStart: room.openingStart, openingCount: room.openingCount, raiTarget: room.raiTarget,
+                                       heightM: room.heightM, wallThicknessM: room.wallThicknessM)
                 }
                 let areas = plan.rooms?.compactMap(\.areaM2) ?? []
                 plan.areaM2 = areas.count == rooms.count ? areas.reduce(0, +) : nil
@@ -427,6 +512,7 @@ struct SurveySketchView: View {
     @State private var measuring: Dimension?
     @State private var photo: PhotosPickerItem?
     @State private var background: UIImage?
+    @State private var chooseBackground = false
     @State private var calibrationPoints: [CGPoint] = []
     @State private var reference = ""
     @State private var metersPerImageWidth: Double?
@@ -470,6 +556,7 @@ struct SurveySketchView: View {
                     PhotosPicker(selection: $photo, matching: .images) {
                         Label("Ricalca una planimetria da foto", systemImage: "photo")
                     }.disabled(!points.isEmpty)
+                    Button("Importa PDF o immagine da File") { chooseBackground = true }.disabled(!points.isEmpty)
                     if background != nil && metersPerImageWidth == nil {
                         Text("Tocca i due estremi di una misura nota sulla planimetria.")
                         TextField("Distanza reale in metri", text: $reference).keyboardType(.decimalPad)
@@ -509,12 +596,24 @@ struct SurveySketchView: View {
                               let image = UIImage(data: data), image.size.width > 0 else {
                             throw SurveyError(message: "Immagine non leggibile.")
                         }
-                        background = image
-                        calibrationPoints = []
-                        metersPerImageWidth = nil
-                        points = []
+                        installBackground(image)
                     } catch { self.error = error.localizedDescription }
                 }
+            }
+            .fileImporter(isPresented: $chooseBackground, allowedContentTypes: [.pdf, .image]) { result in
+                do {
+                    let file = try result.get()
+                    let access = file.startAccessingSecurityScopedResource()
+                    defer { if access { file.stopAccessingSecurityScopedResource() } }
+                    if file.pathExtension.lowercased() == "pdf",
+                       let pdf = PDFDocument(url: file), let page = pdf.page(at: 0) {
+                        let bounds = page.bounds(for: .cropBox)
+                        let scale = 1600 / max(1, max(bounds.width, bounds.height))
+                        installBackground(page.thumbnail(of: CGSize(width: bounds.width * scale, height: bounds.height * scale), for: .cropBox))
+                    } else if let image = UIImage(contentsOfFile: file.path) {
+                        installBackground(image)
+                    } else { throw SurveyError(message: "Impossibile leggere il PDF o l’immagine.") }
+                } catch { self.error = error.localizedDescription }
             }
             .sheet(isPresented: Binding(get: { measuring != nil }, set: { if !$0 { measuring = nil } })) {
                 NavigationStack {
@@ -533,6 +632,15 @@ struct SurveySketchView: View {
                 }.onDisappear { disto.stop() }
             }
         }
+    }
+
+    private func installBackground(_ image: UIImage) {
+        guard image.size.width > 0, image.size.height > 0 else { return }
+        background = image
+        calibrationPoints = []
+        metersPerImageWidth = nil
+        points = []
+        error = ""
     }
 
     private var distanceMenu: some View {

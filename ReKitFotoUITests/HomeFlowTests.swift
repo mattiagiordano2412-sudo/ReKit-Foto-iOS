@@ -83,6 +83,38 @@ final class HomeFlowTests: XCTestCase {
     }
 
     @MainActor
+    func testDrawSaveAndReopenAPlanWithoutCamera() {
+        let app = launch()
+        let survey = app.buttons["drawSurvey"]
+        XCTAssertTrue(survey.waitForExistence(timeout: 15))
+        survey.tap()
+        let draw = app.buttons["drawRoom"]
+        XCTAssertTrue(draw.waitForExistence(timeout: 5))
+        draw.tap()
+        XCTAssertTrue(app.textFields["sketchWidth"].waitForExistence(timeout: 5))
+        XCTAssertEqual(app.textFields["sketchWidth"].value as? String, "4")
+        XCTAssertEqual(app.textFields["sketchDepth"].value as? String, "3")
+        app.buttons["saveSketch"].tap()
+        let area = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 12")).firstMatch
+        XCTAssertTrue(area.waitForExistence(timeout: 8))
+        attachScreenshot(app, name: "Pianta senza fotocamera")
+        let model = app.buttons["survey3D"]
+        XCTAssertTrue(model.isEnabled)
+        model.tap()
+        XCTAssertTrue(app.navigationBars["Modello 3D"].waitForExistence(timeout: 5))
+        attachScreenshot(app, name: "Modello 3D")
+        app.buttons["Chiudi"].tap()
+        let add = app.buttons["addDrawingRoom"]
+        XCTAssertTrue(add.waitForExistence(timeout: 5))
+        add.tap()
+        XCTAssertTrue(app.buttons["saveSketch"].waitForExistence(timeout: 5))
+        app.buttons["saveSketch"].tap()
+        let total = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 24")).firstMatch
+        XCTAssertTrue(total.waitForExistence(timeout: 8))
+        attachScreenshot(app, name: "Due locali sulla pianta")
+    }
+
+    @MainActor
     private func launch(withCatalog: Bool = false) -> XCUIApplication {
         let app = XCUIApplication()
         app.launchEnvironment["REKIT_UI_SESSION"] = UUID().uuidString

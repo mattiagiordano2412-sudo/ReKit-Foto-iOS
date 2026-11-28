@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 import UIKit
 import AVKit
+import SceneKit
 
 struct SurveyDetail: View {
     @State private var record: SurveyRecord
@@ -50,6 +51,8 @@ struct SurveyDetail: View {
             if let drawing {
                 SurveyCanvas(walls: drawing.geometry.walls, openings: drawing.geometry.openings,
                              furniture: drawing.furniture, openingSymbols: drawing.symbols.flatMap(\.geometry)).frame(height: 260)
+                Button { sheet = .model } label: { Label("Apri modello 3D", systemImage: "cube.transparent") }
+                    .accessibilityIdentifier("survey3D")
             }
             if let roomArea {
                 Text("Superficie \((roomArea).formatted(.number.precision(.fractionLength(2)))) m²")
@@ -125,6 +128,13 @@ struct SurveyDetail: View {
         }
         .sheet(item: $sheet) { presentation in
             switch presentation {
+            case .model:
+                NavigationStack {
+                    SurveyModelView(record: record, room: roomIndex)
+                        .navigationTitle("Modello 3D")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("Chiudi") { sheet = nil } }
+                }
             case .edit:
                 SurveyPlanEditor(initial: record) { updated in
                     try saveEdits?(updated)
@@ -157,9 +167,10 @@ struct SurveyDetail: View {
     }
 
     private enum Presentation: Identifiable {
-        case edit, video(URL), share(URL), save(URL), folder(URL?)
+        case model, edit, video(URL), share(URL), save(URL), folder(URL?)
         var id: String {
             switch self {
+            case .model: return "model"
             case .edit: return "edit"
             case .video(let file): return file.lastPathComponent
             case .share: return "share"
@@ -327,5 +338,84 @@ struct SurveyDocumentPicker: UIViewControllerRepresentable {
             if let url = urls.first { picked(url) }
         }
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { cancelled() }
+    }
+}
+private struct SurveyModelView: UIViewRepresentable {
+    let record: SurveyRecord
+    let room: Int?
+
+    func makeUIView(context: Context) -> SCNView {
+        let preview = SCNView()
+        preview.scene = makeScene()
+        preview.allowsCameraControl = true
+        preview.autoenablesDefaultLighting = true
+        preview.antialiasingMode = .multisampling4X
+        preview.backgroundColor = UIColor(red: 0.89, green: 0.92, blue: 0.94, alpha: 1)
+        preview.accessibilityIdentifier = "surveyModelScene"
+        return preview
+    }
+
+    func updateUIView(_ view: SCNView, context: Context) {}
+
+    private func makeScene() -> SCNScene {
+        let scene = SCNScene()
+        let rooms = record.rooms ?? []
+        let selected = rooms.indices.filter { room == nil || room == $0 }
+        var walls: [SurveyWall] = []
+        let openings = record.specifiedOpenings ?? []
+        func addWall(_ edge: SurveyWall, bottom: Double, top: Double, depth: Double, color: UIColor) {
+            guard edge.length > 0.001, top - bottom > 0.001 else { return }
+            let block = SCNBox(width: edge.length, height: top - bottom, length: depth, chamferRadius: 0)
+            block.firstMaterial?.diffuse.contents = color
+            let node = SCNNode(geometry: block)
+            node.position = SCNVector3((edge.x1 + edge.x2) / 2, (bottom + top) / 2, (edge.z1 + edge.z2) / 2)
+            node.eulerAngles.y = Float(-atan2(edge.z2 - edge.z1, edge.x2 - edge.x1))
+            scene.rootNode.addChildNode(node)
+        }
+        for i in selected {
+            let item = rooms[i]
+            guard item.wallStart >= 0, item.wallCount > 0, item.wallStart + item.wallCount <= record.walls.count else { continue }
+            let range = item.wallStart..<(item.wallStart + item.wallCount)
+            let height = item.heightM ?? 2.7, depth = item.wallThicknessM ?? 0.15
+            for index in range {
+                let wall = record.walls[index]
+                walls.append(wall)
+                let typed = openings.filter { $0.wallIndex == index }
+                for segment in wall.cut(at: record.openings) {
+                    addWall(segment, bottom: 0, top: height, depth: depth, color: .systemGray5)
+                }
+                for item in typed {
+                    guard let cut = item.symbol(in: record.walls)?.cut else { continue }
+                    let sill = min(height, max(0, item.sill))
+                    let header = min(height, sill + item.height)
+                    addWall(cut, bottom: 0, top: sill, depth: depth, color: .systemGray5)
+                    addWall(cut, bottom: header, top: height, depth: depth, color: .systemGray5)
+                    if item.kind.glazed {
+                        addWall(cut, bottom: sill, top: header, depth: depth * 0.12, color: UIColor.systemTeal.withAlphaComponent(0.34))
+                    }
+                }
+            }
+        }
+        if walls.isEmpty {
+            walls = record.walls
+            for wall in walls.flatMap({ $0.cut(at: record.openings) }) {
+                addWall(wall, bottom: 0, top: 2.7, depth: 0.15, color: .systemGray5)
+            }
+        }
+        let xs = walls.flatMap { [$0.x1, $0.x2] }, zs = walls.flatMap { [$0.z1, $0.z2] }
+        let loX = xs.min() ?? 0, hiX = xs.max() ?? 1, loZ = zs.min() ?? 0, hiZ = zs.max() ?? 1
+        let x = (loX + hiX) / 2, z = (loZ + hiZ) / 2
+        let span = max(4, hiX - loX, hiZ - loZ)
+        let floor = SCNFloor()
+        floor.firstMaterial?.diffuse.contents = UIColor(red: 0.89, green: 0.92, blue: 0.94, alpha: 1)
+        floor.reflectivity = 0
+        scene.rootNode.addChildNode(SCNNode(geometry: floor))
+        let camera = SCNNode()
+        camera.camera = SCNCamera()
+        camera.camera?.zFar = max(100, span * 8)
+        camera.position = SCNVector3(x + span * 0.9, span * 1.1 + 2, z + span * 1.05)
+        camera.look(at: SCNVector3(x, 0.8, z))
+        scene.rootNode.addChildNode(camera)
+        return scene
     }
 }

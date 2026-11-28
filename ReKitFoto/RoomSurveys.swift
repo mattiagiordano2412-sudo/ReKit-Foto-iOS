@@ -287,11 +287,25 @@ struct SurveyCanvas: View {
     var reference: Int? = nil
     var wallPicked: ((Int) -> Void)?
     var openingSymbols: [SurveyWall] = []
+    var draggingWalls: Range<Int>?
+    var onDrag: ((SurveyPoint) -> Void)?
+    @State private var drag: CGSize = .zero
+
     var body: some View {
         GeometryReader { proxy in
             Canvas { context, size in
                 guard let projection = Projection(walls: walls, size: size) else { return }
                 let point = projection.point
+                if let draggingWalls {
+                    var moving = Path()
+                    for index in draggingWalls where walls.indices.contains(index) {
+                        let wall = walls[index]
+                        let a = point(wall.x1, wall.z1), b = point(wall.x2, wall.z2)
+                        moving.move(to: CGPoint(x: a.x + drag.width, y: a.y + drag.height))
+                        moving.addLine(to: CGPoint(x: b.x + drag.width, y: b.y + drag.height))
+                    }
+                    context.stroke(moving, with: .color(rekitBlue), lineWidth: 4)
+                }
                 for item in furniture {
                     var path = Path()
                     for border in item.outline {
@@ -342,7 +356,15 @@ struct SurveyCanvas: View {
                     context.draw(text, at: center)
                 }
             }
-            .gesture(SpatialTapGesture().onEnded { event in
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 8)
+                .onChanged { drag = $0.translation }
+                .onEnded { event in
+                    drag = .zero
+                    guard let onDrag, let projection = Projection(walls: walls, size: proxy.size) else { return }
+                    onDrag(SurveyPoint(x: Double(event.translation.width) / projection.scale, z: Double(event.translation.height) / projection.scale))
+                }, including: onDrag == nil ? .none : .gesture)
+            .simultaneousGesture(SpatialTapGesture().onEnded { event in
                 guard let wallPicked, let projection = Projection(walls: walls, size: proxy.size) else { return }
                 var distance: CGFloat = 22
                 var selected: Int?
@@ -356,7 +378,7 @@ struct SurveyCanvas: View {
                     if gap < distance { distance = gap; selected = index }
                 }
                 if let selected { wallPicked(selected) }
-            }, including: wallPicked == nil ? .none : .gesture)
+            }, including: wallPicked == nil || onDrag != nil ? .none : .gesture)
         }.frame(minHeight: 250).accessibilityLabel("Planimetria quotata")
     }
 
@@ -1136,10 +1158,11 @@ private final class LiveSurveyMap: UIView {
         let xs = all.map(\.x), zs = all.map(\.z)
         let minX = xs.min() ?? first.x, minZ = zs.min() ?? first.z
         let width = (xs.max() ?? minX) - minX, height = (zs.max() ?? minZ) - minZ
-        let scale = min((rect.width - 22) / max(width, 0.6), (rect.height - 48) / max(height, 0.6))
+        let viewWidth = Double(rect.width), viewHeight = Double(rect.height)
+        let scale = min((viewWidth - 22) / max(width, 0.6), (viewHeight - 48) / max(height, 0.6))
         func plot(_ x: Double, _ z: Double) -> CGPoint {
-            CGPoint(x: (rect.width - width * scale) / 2 + (x - minX) * scale,
-                    y: (rect.height - height * scale) / 2 + 9 + (z - minZ) * scale)
+            CGPoint(x: (viewWidth - width * scale) / 2 + (x - minX) * scale,
+                    y: (viewHeight - height * scale) / 2 + 9 + (z - minZ) * scale)
         }
         let completedLines = UIBezierPath()
         for wall in completed {

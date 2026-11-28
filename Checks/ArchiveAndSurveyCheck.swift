@@ -53,7 +53,16 @@ import Foundation
         let reloaded = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(second))
         let plan = try reloaded.drawing(room: 1, excluding: [])
         precondition(plan.symbols.count == 1 && plan.dxf().contains("PORTE_FINESTRE"))
-        print("Photo archive, Revit manifest, openings and multiroom DXF passed")
+        let rectangle = SurveySketch.rectangle(width: 4, depth: 3)
+        let roomFromSketch = try SurveySketch.room(rectangle, name: "Bagno", project: project.id, planName: "P0")
+        precondition(roomFromSketch.areaM2 == 12 && roomFromSketch.walls.count == 4)
+        let bowTie = [rectangle[0], rectangle[2], rectangle[1], rectangle[3]]
+        precondition((try? SurveySketch.room(bowTie, name: "Errore", project: project.id, planName: "P0")) == nil)
+        let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
+        let aligned = SurveySketch.snappedOffset(moving: [left], fixed: [left],
+            offset: .init(x: 0.2, z: 0.28), spacing: 0.15)
+        precondition(abs(aligned.z - 0.15) < 0.0001 && aligned.x == 0.2)
+        print("Photo archive, Revit manifest, manual sketch, snapping and multiroom DXF passed")
     }
 
     private static func unzip(_ file: URL, _ entry: String) throws -> Data {

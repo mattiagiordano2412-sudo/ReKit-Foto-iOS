@@ -98,10 +98,12 @@ struct SurveySpace: Codable {
     var openingStart: Int?
     var openingCount: Int?
     var raiTarget: Int?
+    var heightM: Double?
+    var wallThicknessM: Double?
 
     func scaled(_ factor: Double) -> SurveySpace {
         SurveySpace(name: name, wallStart: wallStart, wallCount: wallCount, method: method,
-                    areaM2: areaM2.map { $0 * factor * factor }, openingStart: openingStart, openingCount: openingCount, raiTarget: raiTarget)
+                    areaM2: areaM2.map { $0 * factor * factor }, openingStart: openingStart, openingCount: openingCount, raiTarget: raiTarget, heightM: heightM.map { $0 * factor }, wallThicknessM: wallThicknessM.map { $0 * factor })
     }
 
     func center(in walls: [SurveyWall]) -> (Double, Double)? {
@@ -177,7 +179,7 @@ struct SurveyRecord: Codable, Identifiable {
         result.openings += source.openings.map { $0.transformed(originX: -dx) }
         let newRooms = (source.rooms ?? []).map { room in
             SurveySpace(name: room.name, wallStart: room.wallStart + wallShift, wallCount: room.wallCount, method: room.method,
-                        areaM2: room.areaM2, openingStart: room.openingStart.map { $0 + openingShift }, openingCount: room.openingCount, raiTarget: room.raiTarget)
+                        areaM2: room.areaM2, openingStart: room.openingStart.map { $0 + openingShift }, openingCount: room.openingCount, raiTarget: room.raiTarget, heightM: room.heightM, wallThicknessM: room.wallThicknessM)
         }
         result.rooms = (rooms ?? []) + newRooms
         result.furniture = (furniture ?? []) + (source.furniture ?? []).map { item in
@@ -410,5 +412,31 @@ enum SurveySketch {
             || (abs(a2) < tolerance && contains(a, b.x2, b.z2))
             || (abs(b1) < tolerance && contains(b, a.x1, a.z1))
             || (abs(b2) < tolerance && contains(b, a.x2, a.z2))
+    }
+}
+extension SurveySketch {
+    static func snappedOffset(moving: [SurveyWall], fixed: [SurveyWall], offset: SurveyPoint,
+                              spacing: Double, maximumCorrection: Double = 0.22) -> SurveyPoint {
+        var best = maximumCorrection
+        var adjusted = offset
+        for a in moving where a.length >= 0.3 {
+            let ax = (a.x2 - a.x1) / a.length, az = (a.z2 - a.z1) / a.length
+            for b in fixed where b.length >= 0.3 {
+                let ux = (b.x2 - b.x1) / b.length, uz = (b.z2 - b.z1) / b.length
+                guard abs(ax * uz - az * ux) <= 0.025 else { continue }
+                let nx = -uz, nz = ux
+                let x1 = a.x1 + offset.x - b.x1, z1 = a.z1 + offset.z - b.z1
+                let x2 = a.x2 + offset.x - b.x1, z2 = a.z2 + offset.z - b.z1
+                let t1 = x1 * ux + z1 * uz, t2 = x2 * ux + z2 * uz
+                let shared = min(b.length, max(t1, t2)) - max(0, min(t1, t2))
+                guard shared >= min(0.55, min(a.length, b.length) * 0.5) else { continue }
+                let gap = (x1 + x2) * nx / 2 + (z1 + z2) * nz / 2
+                let correction = (gap >= 0 ? spacing : -spacing) - gap
+                guard abs(correction) < best else { continue }
+                best = abs(correction)
+                adjusted = .init(x: offset.x + nx * correction, z: offset.z + nz * correction)
+            }
+        }
+        return adjusted
     }
 }
