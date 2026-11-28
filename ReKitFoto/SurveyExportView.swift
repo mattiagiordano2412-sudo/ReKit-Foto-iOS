@@ -211,7 +211,7 @@ struct SurveyFurnitureControls: View {
     }
 }
 
-private enum SurveyRevitFolder {
+enum SurveyRevitFolder {
     static func write(_ file: URL, bookmark: Data) throws {
         var stale = false
         let folder = try URL(resolvingBookmarkData: bookmark, bookmarkDataIsStale: &stale)
@@ -232,7 +232,7 @@ private enum SurveyRevitFolder {
     }
 }
 
-private struct SurveyShareSheet: UIViewControllerRepresentable {
+struct SurveyShareSheet: UIViewControllerRepresentable {
     let file: URL
     let dismiss: () -> Void
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -243,7 +243,7 @@ private struct SurveyShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
-private struct SurveyDocumentPicker: UIViewControllerRepresentable {
+struct SurveyDocumentPicker: UIViewControllerRepresentable {
     enum Destination { case export(URL), folder }
     let destination: Destination
     let picked: (URL) -> Void

@@ -119,6 +119,7 @@ private struct SurveyReview: View {
     @State private var name: String
     @State private var index = 0
     @State private var measured = ""
+    @StateObject private var disto = DistoConnection()
     @State private var calibration: SurveyRecord.Calibration?
     @State private var showReference = false
     @State private var error = ""
@@ -175,6 +176,7 @@ private struct SurveyReview: View {
                             }
                         }
                         TextField("Lunghezza DISTO in metri", text: $measured).keyboardType(.decimalPad)
+                        DistoControls(connection: disto) { measured = String($0) }
                         Button("Calibra il rilievo") { apply() }
                     }
                     if let calibration {
@@ -191,6 +193,7 @@ private struct SurveyReview: View {
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle("Verifica pianta del piano")
+            .onDisappear { disto.stop() }
             .onChange(of: index) { _ in calibration = nil; measured = ""; error = "" }
             .onChange(of: measured) { _ in calibration = nil; error = "" }
             .toolbar {
