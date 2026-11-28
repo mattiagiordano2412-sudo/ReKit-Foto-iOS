@@ -7,6 +7,7 @@ struct Project: Codable, Identifiable {
     let rooms: [Room]
     let works: [Work]
     var id: String { projectId }
+    var isLocal: Bool { projectId.hasPrefix("locale-") }
 }
 struct Room: Codable, Identifiable {
     let id: String
@@ -102,6 +103,15 @@ struct PhotoArchive {
     func projects() -> [Project] {
         files(in: catalogs).compactMap { read(Project.self, at: $0) }
             .sorted { $0.projectName.localizedStandardCompare($1.projectName) == .orderedAscending }
+    }
+
+    func createLocalProject() throws -> Project {
+        let project = Project(version: 1, projectId: "locale-" + UUID().uuidString.lowercased(),
+                              projectName: "Cantiere locale", rooms: [], works: [])
+        try mkdir(catalogs)
+        let target = catalogs.appendingPathComponent(project.id + ".json")
+        try JSONEncoder().encode(project).write(to: target, options: .atomic)
+        return project
     }
 
     func captures() -> [Capture] {

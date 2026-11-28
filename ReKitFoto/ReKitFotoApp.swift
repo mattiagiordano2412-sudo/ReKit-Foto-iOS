@@ -16,117 +16,144 @@ import UniformTypeIdentifiers
     }
 }
 
-struct SplashScreen<Content: View>: View {
-    private let onAnimationFinish: () -> Content
-    @State private var constructionOpacity = 1.0
-    @State private var flashOpacity = 0.0
-    @State private var irisProgress = 0.0
-    @State private var logoOpacity = 0.0
-    @State private var darkStage = false
+private struct SplashScreen<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var start = Date()
     @State private var completed = false
+    private let content: () -> Content
 
-    init(onAnimationFinish: @escaping () -> Content) {
-        self.onAnimationFinish = onAnimationFinish
-    }
+    init(@ViewBuilder content: @escaping () -> Content) { self.content = content }
 
     var body: some View {
-        if completed {
-            onAnimationFinish()
+        if completed || reduceMotion {
+            content()
         } else {
-            intro.task { await runAnimation() }
-        }
-    }
-
-    private var intro: some View {
-        ZStack {
-            Color(red: 0.125, green: 0.129, blue: 0.122).ignoresSafeArea()
-            if !darkStage {
-                Image("ConstructionBackground")
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(constructionOpacity)
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-                Color(red: 0.95, green: 0.945, blue: 0.925).opacity(0.18).ignoresSafeArea()
-            } else {
-                ZStack {
-                    Circle().fill(Color(red: 0.08, green: 0.09, blue: 0.085))
-                        .frame(width: 310, height: 310)
-                    Image("RekitFotoLogo")
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: 260, height: 220)
-                        .opacity(logoOpacity)
-                        .mask(ApertureMask(progress: irisProgress))
-                    IrisBlades(progress: irisProgress)
-                        .frame(width: 310, height: 310)
-                }
-                .compositingGroup()
+            TimelineView(.animation) { time in
+                AndroidSplashFrame(progress: min(1, max(0, time.date.timeIntervalSince(start) / 3.4)))
             }
-            Color.white.opacity(flashOpacity).ignoresSafeArea()
+            .ignoresSafeArea()
+            .accessibilityHidden(true)
+            .task {
+                do {
+                    try await Task.sleep(nanoseconds: 3_400_000_000)
+                    completed = true
+                } catch { return }
+            }
         }
-    }
-
-    private func runAnimation() async {
-        try? await Task.sleep(nanoseconds: 800_000_000)
-        withAnimation(.easeIn(duration: 0.1)) { flashOpacity = 1 }
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        withAnimation(.easeOut(duration: 0.2)) { flashOpacity = 0 }
-        try? await Task.sleep(nanoseconds: 200_000_000)
-        withAnimation(.linear(duration: 0.01)) {
-            constructionOpacity = 0
-            darkStage = true
-        }
-        withAnimation(.easeInOut(duration: 1.1)) {
-            irisProgress = 1
-            logoOpacity = 1
-        }
-        try? await Task.sleep(nanoseconds: 1_700_000_000)
-        withAnimation(.easeOut(duration: 0.25)) { logoOpacity = 0 }
-        withAnimation(.easeInOut(duration: 0.6)) { irisProgress = 0 }
-        try? await Task.sleep(nanoseconds: 650_000_000)
-        if !Task.isCancelled { completed = true }
     }
 }
 
-private struct ApertureMask: Shape {
-    var progress: Double
-    func path(in rect: CGRect) -> Path {
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let radius = min(rect.width, rect.height) * (0.06 + 0.40 * progress)
-        var path = Path()
-        for index in 0..<8 {
-            let angle = Double(index) * .pi / 4 - .pi / 2 + progress * .pi / 8
-            let point = CGPoint(x: center.x + CGFloat(cos(angle)) * radius,
-                                y: center.y + CGFloat(sin(angle)) * radius)
-            if index == 0 { path.move(to: point) } else { path.addLine(to: point) }
-        }
-        path.closeSubpath()
-        return path
-    }
-}
+private struct AndroidSplashFrame: View {
+    let progress: Double
+    private let colors: [UInt32] = [0x313436, 0x363A3B, 0x333638, 0x292C2E, 0x252729, 0x272A2C, 0x2D3032, 0x303234]
+    private let construction = UIImage(named: "AndroidConstruction")
+    private let logo = UIImage(named: "rekit_home_logo")
 
-private struct IrisBlades: View {
-    var progress: Double
     var body: some View {
-        Canvas { context, size in
-            let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let outer = min(size.width, size.height) * 0.47
-            let inner = outer * (0.06 + 0.78 * progress)
-            for index in 0..<8 {
-                let outerAngle = Double(index) * .pi / 4 - .pi / 2
-                let innerAngle = outerAngle + progress * .pi / 8
-                let points = [
-                    CGPoint(x: center.x + CGFloat(cos(innerAngle)) * inner, y: center.y + CGFloat(sin(innerAngle)) * inner),
-                    CGPoint(x: center.x + CGFloat(cos(outerAngle)) * outer, y: center.y + CGFloat(sin(outerAngle)) * outer),
-                    CGPoint(x: center.x + CGFloat(cos(outerAngle + .pi / 4)) * outer, y: center.y + CGFloat(sin(outerAngle + .pi / 4)) * outer),
-                    CGPoint(x: center.x + CGFloat(cos(innerAngle + .pi / 4)) * inner, y: center.y + CGFloat(sin(innerAngle + .pi / 4)) * inner)
-                ]
-                var path = Path(); path.move(to: points[0]); points.dropFirst().forEach { path.addLine(to: $0) }; path.closeSubpath()
-                context.fill(path, with: .color(index.isMultiple(of: 2) ? Color(white: 0.22) : Color(white: 0.17)))
-                context.stroke(path, with: .color(Color(red: 0.90, green: 0.88, blue: 0.84)), lineWidth: 1.5)
-            }
+        Canvas { context, size in draw(context, size: size) }
+    }
+
+    private func draw(_ context: GraphicsContext, size: CGSize) {
+        let bounds = CGRect(origin: .zero, size: size)
+        let short = min(size.width, size.height)
+        guard short > 0 else { return }
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let background = Path(bounds)
+        context.fill(background, with: .color(rgb(0x121212)))
+        let photoRect = construction.map {
+            imageBounds($0, center: center, scale: max(size.width / $0.size.width, size.height / $0.size.height),
+                        anchorX: 0.5, anchorY: 0.5)
         }
+        if progress < 0.30 {
+            if let photoRect, let construction { context.draw(Image(uiImage: construction), in: photoRect) }
+            let expansion = interval(0.22, 0.30)
+            if expansion <= 0 { return }
+            let flash = CGPoint(x: max(size.width * 0.025, (photoRect?.minX ?? 0) + (photoRect?.width ?? size.width) * 0.252),
+                                y: (photoRect?.minY ?? 0) + (photoRect?.height ?? size.height) * 0.594)
+            let radius = max(1, hypot(size.width, size.height) * 1.4 * ease(expansion))
+            context.fill(background, with: .radialGradient(
+                Gradient(colors: [.white, rgb(0xFFFDE7).opacity(238 / 255.0), .white.opacity(0)]),
+                center: flash, startRadius: 0, endRadius: radius))
+            let length = short * (0.045 + 0.19 * expansion)
+            var rays = Path()
+            rays.move(to: CGPoint(x: flash.x - length, y: flash.y)); rays.addLine(to: CGPoint(x: flash.x + length, y: flash.y))
+            rays.move(to: CGPoint(x: flash.x, y: flash.y - length)); rays.addLine(to: CGPoint(x: flash.x, y: flash.y + length))
+            context.stroke(rays, with: .color(.white.opacity(200 / 255.0 * sin(.pi * expansion))), lineWidth: 1.25)
+            context.fill(background, with: .color(.white.opacity(ease(max(0, (expansion - 0.60) / 0.40)))))
+            return
+        }
+        let opening = progress < 0.66 ? ease(interval(0.38, 0.66)) : 1 - ease(interval(0.82, 1))
+        drawIris(context, bounds: bounds, center: center, short: short, opening: opening)
+        if progress < 0.38 {
+            let dissolve = interval(0.30, 0.38)
+            if let photoRect, let construction {
+                var overlay = context
+                overlay.opacity = 82 / 255.0 * (1 - dissolve)
+                overlay.draw(Image(uiImage: construction), in: photoRect)
+            }
+            context.fill(background, with: .color(.white.opacity(1 - ease(dissolve))))
+        } else {
+            context.fill(background, with: .color(rgb(0x121212).opacity(ease(interval(0.965, 1)))))
+        }
+    }
+
+    private func drawIris(_ context: GraphicsContext, bounds: CGRect, center: CGPoint, short: Double, opening: Double) {
+        let edge = rgb(0x2C2C2C)
+        let rings: [(Double, UInt32)] = [(0.495, 0x0D0F10), (0.488, 0x424749), (0.483, 0x1C1F20), (0.469, 0x2C2C2C)]
+        for (fraction, color) in rings {
+            let r = short * fraction
+            context.fill(Path(ellipseIn: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)),
+                         with: .color(rgb(color)))
+        }
+        let radius = short * 0.465
+        let step = Double.pi / 4
+        func project(_ point: CGPoint, _ angle: Double, _ distance: Double) -> CGPoint {
+            CGPoint(x: point.x + cos(angle) * distance, y: point.y + sin(angle) * distance)
+        }
+        let blades = (0..<8).map { index -> (tip: CGPoint, handle: CGPoint, rim: CGPoint, rimAngle: Double) in
+            let base = Double(index) * step - Double.pi / 2 - step / 2
+            let tip = base - (1 - opening) * step * 0.64
+            let rim = base + 1.02 + 0.24 * opening
+            let point = project(center, tip, radius * 0.94 * opening)
+            let handle = project(point, tip + .pi / 2 - step / 2, radius * (0.54 - 0.37 * opening))
+            return (point, handle, project(center, rim, radius), rim)
+        }
+        for index in blades.indices {
+            let blade = blades[index], next = blades[(index + 1) % blades.count]
+            var path = Path()
+            path.move(to: blade.tip)
+            path.addQuadCurve(to: blade.rim, control: blade.handle)
+            path.addRelativeArc(center: center, radius: radius, startAngle: .radians(blade.rimAngle), delta: .radians(step))
+            path.addQuadCurve(to: next.tip, control: next.handle)
+            path.closeSubpath()
+            context.fill(path, with: .color(rgb(colors[index])))
+            context.stroke(path, with: .color(edge), lineWidth: 2)
+        }
+        guard opening > 0, let first = blades.first else { return }
+        var aperture = Path()
+        aperture.move(to: first.tip)
+        for blade in blades.dropFirst() { aperture.addLine(to: blade.tip) }
+        aperture.closeSubpath()
+        var clipped = context
+        clipped.clip(to: aperture)
+        clipped.fill(Path(bounds), with: .color(rgb(0xF3F2EE)))
+        if let logo {
+            let rect = imageBounds(logo, center: center, scale: short * 0.70 / (logo.size.width * 0.734),
+                                   anchorX: 0.512, anchorY: 0.444)
+            clipped.draw(Image(uiImage: logo), in: rect)
+        }
+        context.stroke(aperture, with: .color(edge))
+    }
+
+    private func imageBounds(_ image: UIImage, center: CGPoint, scale: Double, anchorX: Double, anchorY: Double) -> CGRect {
+        let width = image.size.width * scale, height = image.size.height * scale
+        return CGRect(x: center.x - width * anchorX, y: center.y - height * anchorY, width: width, height: height)
+    }
+
+    private func interval(_ from: Double, _ to: Double) -> Double { max(0, min(1, (progress - from) / (to - from))) }
+    private func ease(_ t: Double) -> Double { t * t * (3 - 2 * t) }
+    private func rgb(_ hex: UInt32) -> Color {
+        Color(red: Double(hex >> 16 & 255) / 255, green: Double(hex >> 8 & 255) / 255, blue: Double(hex & 255) / 255)
     }
 }
 

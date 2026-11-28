@@ -27,6 +27,7 @@ struct Home: View {
     @State private var gallery: [PhotosPickerItem] = []
     @State private var sheet: Screen?
     @State private var alertProject: Project?
+    @State private var openSurvey = false
     @State private var recorder: AVAudioRecorder?
     @State private var recording: VoiceCapture?
     @State private var sendAfterLink = false
@@ -36,7 +37,7 @@ struct Home: View {
         case catalog, photos, cover(String), folder
         var types: [UTType] {
             switch self {
-            case .catalog: return [.json]
+            case .catalog: return [.json, .plainText]
             case .folder: return [.folder]
             default: return [.image]
             }
@@ -100,6 +101,11 @@ struct Home: View {
             }
             .background(paper.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .navigationDestination(isPresented: $openSurvey) {
+                if let project {
+                    RoomSurveysView(root: archive.root, projectId: project.id, roomName: room?.name ?? "")
+                }
+            }
             .tint(rekitBlue)
             .onAppear(perform: reload)
             .onChange(of: projectId) { _ in
@@ -156,12 +162,16 @@ struct Home: View {
             }.frame(height: 150).clipShape(RoundedRectangle(cornerRadius: 14))
             action("Imposta anteprima cantiere") { selectFile(.cover(projectId)) }.disabled(project == nil)
             action("Mostra foto caricate") { sheet = .archive }.disabled(project == nil)
-            if let project {
-                NavigationLink {
-                    RoomSurveysView(root: archive.root, projectId: project.id, roomName: room?.name ?? "")
-                } label: { control("Disegna rilievo") }.buttonStyle(.plain)
+            action("Disegna rilievo", primary: true) { openSurvey = true }
+                .accessibilityIdentifier("drawSurvey")
+            if project?.isLocal == true {
+                Text("Cantiere locale sul telefono. Apri il catalogo del progetto per inviare foto e note a Revit.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
-            action("Invia a Revit", primary: true) { sendToRevit() }.disabled(project == nil || busy)
+            action("Invia a Revit") {
+                if project?.isLocal == true { selectFile(.catalog) }
+                else { sendToRevit() }
+            }.disabled(project == nil || busy)
         }.disabled(recorder != nil || busy)
     }
 
@@ -301,6 +311,10 @@ struct Home: View {
 
     private func reload() {
         projects = archive.projects()
+        if projects.isEmpty {
+            do { projects = [try archive.createLocalProject()] }
+            catch { message = "Impossibile preparare l’archivio locale. " + error.localizedDescription }
+        }
         if project == nil { projectId = projects.first?.id ?? "" }
         reloadProject()
     }
@@ -319,8 +333,11 @@ struct Home: View {
             guard let first = items.first else { return }
             switch fileChoice {
             case .catalog:
-                projectId = try archive.importCatalog(from: first).id
-                reload()
+                let imported = try archive.importCatalog(from: first)
+                projects = archive.projects()
+                if !projects.contains(where: { $0.id == imported.id }) { projects.append(imported) }
+                projectId = imported.id
+                reloadProject()
             case .folder:
                 let access = first.startAccessingSecurityScopedResource()
                 defer { if access { first.stopAccessingSecurityScopedResource() } }
@@ -457,6 +474,10 @@ struct Home: View {
 
     private func sendToRevit(_ ids: Set<String>? = nil) {
         guard let project else { return }
+        if project.isLocal {
+            afterClosing { message = "Per questo cantiere locale puoi salvare o condividere lo ZIP. L’invio diretto richiede il catalogo Revit del progetto." }
+            return
+        }
         guard let bookmark = UserDefaults.standard.data(forKey: photosFolderKey) else {
             sendAfterLink = true
             pendingPhotoSelection = ids

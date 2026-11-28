@@ -11,6 +11,7 @@ struct RoomSurveysView: View {
     let roomName: String
     @State private var records: [SurveyRecord] = []
     @State private var scanning = false
+    @State private var useGuided = true
     @State private var recordVideos = true
     @State private var draft: SurveyDraft?
     @State private var completedPlan: SurveyRecord?
@@ -24,15 +25,21 @@ struct RoomSurveysView: View {
     var body: some View {
         List {
             Section {
-                Button { appendTarget = nil; scanning = true } label: {
-                    Label("Scansiona la casa", systemImage: "viewfinder")
-                }
+                Button {
+                    appendTarget = nil; useGuided = true; scanning = true
+                } label: {
+                    Label("Scansiona la casa · Segna gli angoli", systemImage: "viewfinder")
+                }.accessibilityIdentifier("guidedSurvey")
                 if SurveyCameraController.canScanAutomatically {
-                    Toggle("Registra anche il video", isOn: $recordVideos)
-                } else {
-                    Text("Il rilievo automatico di più stanze richiede LiDAR e iOS 17. Puoi segnare gli angoli con la fotocamera sui dispositivi compatibili con ARKit.")
-                        .font(.footnote).foregroundStyle(.secondary)
+                    Button {
+                        appendTarget = nil; useGuided = false; scanning = true
+                    } label: {
+                        Label("Scansione automatica LiDAR", systemImage: "cube")
+                    }.accessibilityIdentifier("lidarSurvey")
                 }
+                Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
+                Text("Inizia la ripresa, inquadra il pavimento e segna gli angoli del locale.")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
             ForEach(records) { record in
                 NavigationLink(record.isDraft == true ? "Riprendi bozza · " + record.name : record.name) {
@@ -58,10 +65,12 @@ struct RoomSurveysView: View {
                     completedPlan = destination
                 } cancel: { discardDraft(); scanning = false }
             } else {
-                NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos) { outcome in
+                NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
                     switch outcome {
                     case .success(let measured): draft = measured
-                    case .failure(let error): problem = error.localizedDescription; scanning = false
+                    case .failure(let error):
+                        scanning = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { problem = error.localizedDescription }
                     }
                 } cancelled: { scanning = false }.ignoresSafeArea()
             }
@@ -75,6 +84,7 @@ struct RoomSurveysView: View {
         SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord,
                      otherPlans: records.filter { $0.id != record.id }, onScan: canScan ? { target in
                          appendTarget = target
+                         useGuided = true
                          scanning = true
                      } : nil)
     }
@@ -364,17 +374,18 @@ struct SurveyCanvas: View {
 private struct NativeRoomScanner: UIViewControllerRepresentable {
     let firstRoomName: String
     let recordVideos: Bool
+    let useGuided: Bool
     let finished: (Result<SurveyDraft, Error>) -> Void
     let cancelled: () -> Void
     func makeUIViewController(context: Context) -> SurveyCameraController {
-        SurveyCameraController(firstRoomName: firstRoomName, recordVideos: recordVideos,
+        SurveyCameraController(firstRoomName: firstRoomName, recordVideos: recordVideos, useGuided: useGuided,
                                finished: finished, cancelled: cancelled)
     }
     func updateUIViewController(_ controller: SurveyCameraController, context: Context) {}
     static func dismantleUIViewController(_ controller: SurveyCameraController, coordinator: ()) { controller.stop() }
 }
 
-private final class SurveyCameraController: UIViewController, RoomCaptureViewDelegate {
+private final class SurveyCameraController: UIViewController, RoomCaptureViewDelegate, ARSCNViewDelegate {
     static var canScanAutomatically: Bool {
         if #available(iOS 17.0, *) { return RoomCaptureSession.isSupported }
         return false
@@ -383,6 +394,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private let cancelled: () -> Void
     private let firstRoomName: String
     private let recordVideos: Bool
+    private let useGuided: Bool
     private let worldSession = ARSession()
     private let recordingFolder = FileManager.default.temporaryDirectory
         .appendingPathComponent("ReKit-LiDAR-" + UUID().uuidString, isDirectory: true)
@@ -394,6 +406,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private var guided: ARSCNView?
     private var corners: [ARAnchor] = []
     private var floorY: Float?
+    private let guideLines = SCNNode()
+    private let recordingIndicator = UILabel()
     private var planFloorY: Float?
     private var scanned: [(name: String, draft: SurveyDraft, capture: CapturedRoom?, video: URL?)] = []
     private var active = false
@@ -403,10 +417,11 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private let prompt = UILabel()
     private var captureButton: UIButton?
 
-    init(firstRoomName: String, recordVideos: Bool, finished: @escaping (Result<SurveyDraft, Error>) -> Void,
+    init(firstRoomName: String, recordVideos: Bool, useGuided: Bool, finished: @escaping (Result<SurveyDraft, Error>) -> Void,
          cancelled: @escaping () -> Void) {
         self.firstRoomName = firstRoomName
         self.recordVideos = recordVideos
+        self.useGuided = useGuided
         self.finished = finished
         self.cancelled = cancelled
         super.init(nibName: nil, bundle: nil)
@@ -416,7 +431,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        if #available(iOS 17.0, *), Self.canScanAutomatically {
+        if #available(iOS 17.0, *), !useGuided, Self.canScanAutomatically {
             let capture = RoomCaptureView(frame: view.bounds, arSession: worldSession)
             capture.delegate = self
             lidar = capture
@@ -425,6 +440,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         } else if ARWorldTrackingConfiguration.isSupported {
             let camera = ARSCNView(frame: view.bounds)
             guided = camera
+            camera.delegate = self
+            camera.scene.rootNode.addChildNode(guideLines)
             addCamera(camera)
             let reticle = UILabel()
             reticle.text = "+"
@@ -434,13 +451,14 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             view.addSubview(reticle)
             NSLayoutConstraint.activate([reticle.centerXAnchor.constraint(equalTo: view.centerXAnchor),
                                          reticle.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
-            controls(text: "Punta alla giunzione fra pavimento e parete.", actions: [
+            controls(text: "Premi Inizia ripresa del locale, poi inquadra il pavimento.", actions: [
+                ("Inquadra pavimento", { [weak self] in self?.lockFloor() }),
                 ("Segna angolo", { [weak self] in self?.mark() }),
                 ("Annulla angolo", { [weak self] in self?.undo() }),
-                ("Aggiungi locale", { [weak self] in self?.finishGuided() })
+                ("Chiudi contorno", { [weak self] in self?.finishGuided() })
             ])
         } else {
-            controls(text: "Questo dispositivo non supporta il rilievo con fotocamera.", actions: [])
+            controls(text: "La fotocamera AR richiede un iPhone compatibile.", actions: [])
         }
     }
 
@@ -460,8 +478,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                 } else if let camera = self.guided {
                     let config = ARWorldTrackingConfiguration()
                     config.planeDetection = [.horizontal]
-                    self.active = true
                     camera.session.run(config)
+                    self.refreshCaptureButton()
                 }
             }
         }
@@ -487,27 +505,62 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         prompt.textColor = .white
         prompt.numberOfLines = 0
         stack.addArrangedSubview(prompt)
-        if lidar != nil {
+        if lidar != nil || guided != nil {
             let button = UIButton(type: .system)
             button.tintColor = .white
             button.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
-                if self.active { self.finishLiDAR() } else { self.startLiDAR() }
+                if self.guided != nil {
+                    if self.active { self.finishGuided() } else { self.startGuided() }
+                } else {
+                    if self.active { self.finishLiDAR() } else { self.startLiDAR() }
+                }
             }, for: .touchUpInside)
+            button.accessibilityIdentifier = "startRoomRecording"
+            button.backgroundColor = UIColor(red: 0, green: 0.427, blue: 0.553, alpha: 1)
+            button.layer.cornerRadius = 8
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             stack.addArrangedSubview(button)
             captureButton = button
             refreshCaptureButton()
         }
-        for (title, action) in actions + [
-            ("Verifica pianta del piano", { [weak self] in self?.finishFloor() }),
-            ("Rimuovi ultimo locale", { [weak self] in self?.removeLastRoom() }),
-            ("Esci", { [weak self] in self?.stop(); self?.cancelled() })] {
+        func makeButton(_ title: String, _ action: @escaping () -> Void) -> UIButton {
             let button = UIButton(type: .system)
             button.tintColor = .white
             button.setTitle(title, for: .normal)
+            button.titleLabel?.font = .systemFont(ofSize: 14, weight: .medium)
+            button.titleLabel?.numberOfLines = 2
+            button.titleLabel?.textAlignment = .center
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
             button.addAction(UIAction { _ in action() }, for: .touchUpInside)
-            stack.addArrangedSubview(button)
+            return button
         }
+        func addRow(_ entries: [(String, () -> Void)]) {
+            let row = UIStackView(arrangedSubviews: entries.map { makeButton($0.0, $0.1) })
+            row.distribution = .fillEqually
+            stack.addArrangedSubview(row)
+        }
+        if let floor = actions.first {
+            stack.addArrangedSubview(makeButton(floor.0, floor.1))
+            addRow(Array(actions.dropFirst()))
+        }
+        let closing: [ (String, () -> Void) ] = [
+            ("Verifica pianta del piano", { [weak self] in self?.finishFloor() }),
+            ("Rimuovi ultimo locale", { [weak self] in self?.removeLastRoom() })]
+        if lidar != nil || guided != nil { addRow(closing) }
+        stack.addArrangedSubview(makeButton("Esci") { [weak self] in self?.stop(); self?.cancelled() })
+        recordingIndicator.text = "  ● REC  "
+        recordingIndicator.font = .monospacedDigitSystemFont(ofSize: 16, weight: .bold)
+        recordingIndicator.textColor = .white
+        recordingIndicator.backgroundColor = .systemRed
+        recordingIndicator.layer.cornerRadius = 6
+        recordingIndicator.clipsToBounds = true
+        recordingIndicator.isHidden = true
+        recordingIndicator.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(recordingIndicator)
+        NSLayoutConstraint.activate([
+            recordingIndicator.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            recordingIndicator.centerXAnchor.constraint(equalTo: view.centerXAnchor)])
         view.addSubview(stack)
         let safe = view.safeAreaLayoutGuide
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: safe.leadingAnchor),
@@ -534,14 +587,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         prompt.text = recordVideos ? "Video e scansione LiDAR in corso. Inquadra pavimento, pareti e aperture."
             : "Scansione LiDAR in corso. Inquadra pavimento, pareti e aperture."
         refreshCaptureButton()
-        if recordVideos {
-            firstVideoTimestamp = worldSession.currentFrame?.timestamp
-            video = LiDARVideoRecorder(folder: recordingFolder, orientation: view.window?.windowScene?.interfaceOrientation ?? .portrait)
-            let timer = CADisplayLink(target: self, selector: #selector(recordVideoFrame))
-            timer.preferredFramesPerSecond = 15
-            timer.add(to: .main, forMode: .common)
-            videoTimer = timer
-        }
+        startVideo(session: worldSession)
         lidar.captureSession.run(configuration: RoomCaptureSession.Configuration())
     }
 
@@ -556,12 +602,25 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     @objc private func recordVideoFrame() {
-        guard active, let frame = worldSession.currentFrame,
+        let source = guided?.session ?? worldSession
+        guard active, let frame = source.currentFrame,
               frame.timestamp > (firstVideoTimestamp ?? -.infinity) else { return }
         video?.append(frame)
     }
 
+    private func startVideo(session: ARSession) {
+        guard recordVideos else { return }
+        firstVideoTimestamp = session.currentFrame?.timestamp
+        video = LiDARVideoRecorder(folder: recordingFolder, orientation: view.window?.windowScene?.interfaceOrientation ?? .portrait)
+        let timer = CADisplayLink(target: self, selector: #selector(recordVideoFrame))
+        timer.preferredFramesPerSecond = 15
+        timer.add(to: .main, forMode: .common)
+        videoTimer = timer
+        recordingIndicator.isHidden = false
+    }
+
     private func stopVideoTimer() {
+        recordingIndicator.isHidden = true
         videoTimer?.invalidate()
         videoTimer = nil
     }
@@ -695,7 +754,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     private func refreshCaptureButton() {
-        captureButton?.setTitle(active ? "Termina ripresa" : "Inizia ripresa del locale", for: .normal)
+        let finish = guided != nil ? "Chiudi contorno e termina ripresa" : "Termina ripresa"
+        captureButton?.setTitle(active ? finish : "Inizia ripresa del locale", for: .normal)
         captureButton?.isEnabled = started && !processing && !completed &&
             AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
@@ -707,39 +767,115 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         return SurveyWall(x1: Double(first.x), z1: Double(first.z), x2: Double(last.x), z2: Double(last.z))
     }
 
-    private func mark() {
-        guard active, !processing, let camera = guided,
-              let frame = camera.session.currentFrame, case .normal = frame.camera.trackingState,
+    private func startGuided() {
+        guard let camera = guided, started, !active, !processing, !completed,
+              AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        clearGuide()
+        active = true
+        prompt.text = "Punta al pavimento e premi Inquadra pavimento."
+        startVideo(session: camera.session)
+        refreshCaptureButton()
+    }
+
+    private func lockFloor() {
+        guard active, !processing, let camera = guided else {
+            prompt.text = "Premi prima Inizia ripresa del locale."
+            return
+        }
+        guard corners.isEmpty else {
+            prompt.text = "Il pavimento è già acquisito. Segna il prossimo angolo."
+            return
+        }
+        guard let frame = camera.session.currentFrame, case .normal = frame.camera.trackingState,
               let query = camera.raycastQuery(from: CGPoint(x: camera.bounds.midX, y: camera.bounds.midY),
-                                              allowing: .existingPlaneGeometry, alignment: .horizontal) else {
-            prompt.text = "Muovi lentamente il telefono e inquadra una parte visibile del pavimento."
+                                              allowing: .existingPlaneGeometry, alignment: .horizontal),
+              let hit = camera.session.raycast(query).first(where: {
+                  frame.camera.transform.columns.3.y - $0.worldTransform.columns.3.y >= 0.50
+              }) else {
+            prompt.text = "Muovi lentamente l’iPhone verso il pavimento e riprova."
             return
         }
-        guard let hit = camera.session.raycast(query).first(where: { result in
-            let y = result.worldTransform.columns.3.y
-            return frame.camera.transform.columns.3.y - y >= 0.5 && (floorY.map { abs($0 - y) <= 0.15 } ?? true)
-        }) else {
-            prompt.text = "Punta al pavimento e attendi che venga rilevato."
-            return
-        }
-        let location = hit.worldTransform.columns.3
-        if let planFloorY, abs(planFloorY-location.y) > 0.55 {
+        let elevation = hit.worldTransform.columns.3.y
+        if let planFloorY, abs(planFloorY - elevation) > 0.55 {
             prompt.text = "Salva questa pianta prima di rilevare un altro piano."
             return
         }
-        if let previous = corners.last?.transform.columns.3, hypot(previous.x-location.x, previous.z-location.z) < 0.09 { return }
+        floorY = elevation
+        prompt.text = "Pavimento acquisito. Punta al primo angolo e premi Segna angolo."
+    }
+
+    private func mark() {
+        guard active, !processing, let camera = guided,
+              let frame = camera.session.currentFrame, case .normal = frame.camera.trackingState else {
+            prompt.text = "Inizia la ripresa e muovi lentamente l’iPhone verso il pavimento."
+            return
+        }
+        guard let floorY else { prompt.text = "Premi Inquadra pavimento prima di segnare gli angoli."; return }
+        let cameraPosition = frame.camera.transform.columns.3
+        let direction = -frame.camera.transform.columns.2
+        guard direction.y < -0.06 else {
+            prompt.text = "Inclina l’iPhone verso il pavimento, in direzione dell’angolo."
+            return
+        }
+        let along = (floorY - cameraPosition.y) / direction.y
+        guard (0.2...18).contains(along) else {
+            prompt.text = "Avvicinati all’angolo o inclina l’iPhone verso il pavimento."
+            return
+        }
+        let hit = cameraPosition + direction * along
+        guard corners.allSatisfy({
+            let position = $0.transform.columns.3
+            return hypot(position.x - hit.x, position.z - hit.z) >= 0.09
+        }) else {
+            prompt.text = "Questo angolo è già segnato. Se hai completato il giro, premi Chiudi contorno."
+            return
+        }
         guard corners.count < 36 else { prompt.text = "Hai raggiunto il massimo di 36 angoli."; return }
-        floorY = floorY ?? location.y
-        let corner = ARAnchor(transform: hit.worldTransform)
+        var transform = matrix_identity_float4x4
+        transform.columns.3 = SIMD4(hit.x, floorY, hit.z, 1)
+        let corner = ARAnchor(name: "ReKitSurveyCorner", transform: transform)
         corners.append(corner)
         camera.session.add(anchor: corner)
+        redrawGuide()
         prompt.text = "\(corners.count) angoli segnati. Procedi lungo il contorno della stanza."
     }
 
+    nonisolated func renderer(_ renderer: SCNSceneRenderer, nodeFor anchor: ARAnchor) -> SCNNode? {
+        guard anchor.name == "ReKitSurveyCorner" else { return nil }
+        let sphere = SCNSphere(radius: 0.037)
+        sphere.firstMaterial?.diffuse.contents = UIColor.systemCyan
+        sphere.firstMaterial?.lightingModel = .constant
+        let node = SCNNode(geometry: sphere)
+        node.position.y = 0.04
+        return node
+    }
+
+    private func redrawGuide() {
+        guideLines.childNodes.forEach { $0.removeFromParentNode() }
+        for (a, b) in zip(corners, corners.dropFirst()) {
+            let first = a.transform.columns.3, last = b.transform.columns.3
+            let dx = last.x - first.x, dz = last.z - first.z
+            let cylinder = SCNCylinder(radius: 0.009, height: CGFloat(hypot(dx, dz)))
+            cylinder.firstMaterial?.diffuse.contents = UIColor.systemCyan
+            cylinder.firstMaterial?.lightingModel = .constant
+            let line = SCNNode(geometry: cylinder)
+            line.position = SCNVector3((first.x + last.x) / 2, first.y + 0.025, (first.z + last.z) / 2)
+            line.simdOrientation = simd_quatf(from: SIMD3<Float>(0, 1, 0), to: simd_normalize(SIMD3<Float>(dx, 0, dz)))
+            guideLines.addChildNode(line)
+        }
+    }
+
+    private func clearGuide() {
+        if let camera = guided { for anchor in corners { camera.session.remove(anchor: anchor) } }
+        corners.removeAll()
+        floorY = nil
+        redrawGuide()
+    }
+
     private func undo() {
-        guard let last = corners.popLast() else { return }
+        guard active, !processing, let last = corners.popLast() else { return }
         guided?.session.remove(anchor: last)
-        if corners.isEmpty { floorY = nil }
+        redrawGuide()
         prompt.text = "\(corners.count) angoli segnati."
     }
 
@@ -758,7 +894,21 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             return
         }
         processing = true
-        confirm(SurveyDraft(walls: walls, openings: [], area: area, method: "arkit-corners"), elevation: floorY)
+        active = false
+        stopVideoTimer()
+        refreshCaptureButton()
+        let measured = SurveyDraft(walls: walls, openings: [], area: area, method: "arkit-corners")
+        let elevation = floorY
+        let recorder = video
+        video = nil
+        Task { @MainActor [weak self] in
+            let clip = await recorder?.finish()
+            guard let self, !self.completed else {
+                if let clip { try? FileManager.default.removeItem(at: clip) }
+                return
+            }
+            self.confirm(measured, elevation: elevation, video: clip)
+        }
     }
 
     private func confirm(_ room: SurveyDraft, elevation: Float?, capture: CapturedRoom? = nil, video: URL? = nil) {
@@ -769,7 +919,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             refreshCaptureButton()
             return
         }
-        let warning = recordVideos && capture != nil && video == nil ? "Il rilievo è disponibile. Il video del locale non è stato salvato." : nil
+        let warning = recordVideos && video == nil ? "Il rilievo è disponibile. Il video del locale non è stato salvato." : nil
         let dialog = UIAlertController(title: "Aggiungi locale alla pianta", message: warning, preferredStyle: .alert)
         dialog.addTextField { field in
             field.placeholder = "Nome di stanza o corridoio"
@@ -779,17 +929,16 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             if let video { try? FileManager.default.removeItem(at: video) }
             guard let self else { return }
             self.processing = false
+            self.clearGuide()
             self.refreshCaptureButton()
-            self.prompt.text = self.lidar != nil ? "Premi Inizia ripresa per ripetere il rilievo." : "Continua a segnare o annulla gli angoli."
+            self.prompt.text = "Premi Inizia ripresa per ripetere il rilievo."
         })
         dialog.addAction(UIAlertAction(title: "Aggiungi", style: .default) { [weak self, weak dialog] _ in
             guard let self else { return }
             let entered = dialog?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             self.scanned.append((entered.isEmpty ? "Locale \(self.scanned.count + 1)" : entered, room, capture, video))
             self.planFloorY = self.planFloorY ?? elevation
-            if let camera = self.guided { for corner in self.corners { camera.session.remove(anchor: corner) } }
-            self.corners.removeAll()
-            self.floorY = nil
+            self.clearGuide()
             self.processing = false
             self.refreshCaptureButton()
             self.prompt.text = "\(self.scanned.count) locali acquisiti. Passa attraverso la porta e entra nel prossimo locale."
@@ -798,7 +947,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     }
 
     private func removeLastRoom() {
-        guard !processing, !(lidar != nil && active), let removed = scanned.popLast() else { return }
+        guard !processing, !active, let removed = scanned.popLast() else { return }
         if let clip = removed.video { try? FileManager.default.removeItem(at: clip) }
         if scanned.isEmpty { planFloorY = nil }
         prompt.text = "\(scanned.count) locali nella pianta."
@@ -809,7 +958,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             prompt.text = "Aggiungi almeno un locale alla pianta."
             return
         }
-        guard !(lidar != nil && active), corners.isEmpty else {
+        guard !active, corners.isEmpty else {
             prompt.text = "Aggiungi il locale in corso prima di concludere il piano."
             return
         }
