@@ -1,0 +1,52 @@
+name: ReKit Foto iPhone IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, rekit-iphone-build]
+    paths:
+      - '.github/workflows/rekit-iphone.yml'
+      - 'ReKitFoto/**'
+      - 'ReKitFoto.xcodeproj/**'
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build for physical iPhones
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild -project ReKitFoto.xcodeproj -target ReKitFoto \
+            -configuration Release -sdk iphoneos \
+            ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ReKitProducts" build
+      - name: Verify and package unsigned IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/ReKitProducts/ReKitFoto.app"
+          info="$app/Info.plist"
+          executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$info")
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" = it.rekit.foto
+          xcrun lipo -verify_arch arm64 "$app/$executable"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformName' "$info")" = iphoneos
+          mkdir -p "$RUNNER_TEMP/package/Payload" "$GITHUB_WORKSPACE/artifacts"
+          ditto "$app" "$RUNNER_TEMP/package/Payload/ReKitFoto.app"
+          ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-$version.ipa"
+          (cd "$RUNNER_TEMP/package" && zip -qry "$ipa" Payload)
+          unzip -tq "$ipa"
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReKit-Foto-iPhone-IPA
+          path: artifacts/*.ipa
+          if-no-files-found: error
+          retention-days: 14
