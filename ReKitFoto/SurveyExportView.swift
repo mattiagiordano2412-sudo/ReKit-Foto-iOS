@@ -64,6 +64,7 @@ struct SurveyDetail: View {
 
     var body: some View {
         Form {
+            SurveyFurnitureControls(furniture: localFurniture, excluded: furnitureVisibility)
             if let drawing {
                 SurveyCanvas(walls: drawing.geometry.walls, openings: drawing.geometry.openings,
                              furniture: drawing.furniture, openingSymbols: drawing.symbols.flatMap(\.geometry)).frame(height: 260)
@@ -95,7 +96,6 @@ struct SurveyDetail: View {
                     }
                 }
             }
-            SurveyFurnitureControls(furniture: localFurniture, excluded: furnitureVisibility)
             if let calibration = record.calibration {
                 Section("Scala DISTO") {
                     LabeledContent("Misura LiDAR", value: calibration.capturedMeters.formatted(.number.precision(.fractionLength(3))) + " m")
@@ -123,6 +123,9 @@ struct SurveyDetail: View {
                         Label(format.title, systemImage: format.icon)
                     }.accessibilityIdentifier("surveyExport-\(format.rawValue)")
                 }
+                Button {
+                    exportModel()
+                } label: { Label("Modello 3D OBJ", systemImage: "cube") }
             }.disabled(drawing == nil)
             Section("Esporta DXF") {
                 Button {
@@ -223,6 +226,17 @@ struct SurveyDetail: View {
             } else {
                 send(try drawing.exportDXF())
             }
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func exportModel() {
+        guard let drawing else { return }
+        do {
+            let boxes = SurveyModelView(record: record, room: roomIndex, excluding: excluded).model().boxes
+            guard !boxes.isEmpty else { throw SurveyError(message: "Il modello non contiene elementi esportabili.") }
+            let url = try drawing.exportURL(extension: "obj")
+            try SurveyDrawing.obj(boxes).write(to: url, atomically: true, encoding: .utf8)
+            sheet = .share(url)
         } catch { problem = error.localizedDescription }
     }
 
@@ -595,7 +609,7 @@ struct SurveyFurnitureControls: View {
     var body: some View {
         if !furniture.isEmpty {
             Section("Oggetti rilevati") {
-                LabeledContent("Visibili in pianta", value: "\(furniture.filter { !excluded.contains($0.id) }.count) / \(furniture.count)")
+                Text("\(furniture.filter { !excluded.contains($0.id) }.count) / \(furniture.count) visibili in pianta")
                     .accessibilityIdentifier("surveyObjectCount")
                 ForEach(SurveyObjectGroup.allCases) { group in
                     let items = furniture.filter { $0.category == group }
@@ -709,20 +723,17 @@ private struct SurveyModelView: UIViewRepresentable {
 
     func updateUIView(_ view: SCNView, context: Context) {}
 
-    private func makeScene() -> SCNScene {
-        let scene = SCNScene()
+    func model() -> (walls: [SurveyWall], boxes: [SurveyModelBox]) {
+        var boxes: [SurveyModelBox] = []
         let rooms = record.rooms ?? []
         let selected = rooms.indices.filter { room == nil || room == $0 }
         var walls: [SurveyWall] = []
         let openings = record.specifiedOpenings ?? []
-        func addWall(_ edge: SurveyWall, bottom: Double, top: Double, depth: Double, color: UIColor) {
+        func addWall(_ edge: SurveyWall, bottom: Double, top: Double, depth: Double, label: String = "Parete") {
             guard edge.length > 0.001, top - bottom > 0.001 else { return }
-            let block = SCNBox(width: edge.length, height: top - bottom, length: depth, chamferRadius: 0)
-            block.firstMaterial?.diffuse.contents = color
-            let node = SCNNode(geometry: block)
-            node.position = SCNVector3((edge.x1 + edge.x2) / 2, (bottom + top) / 2, (edge.z1 + edge.z2) / 2)
-            node.eulerAngles.y = Float(-atan2(edge.z2 - edge.z1, edge.x2 - edge.x1))
-            scene.rootNode.addChildNode(node)
+            boxes.append(.init(width: edge.length, height: top - bottom, depth: depth,
+                x: (edge.x1 + edge.x2) / 2, y: (bottom + top) / 2, z: (edge.z1 + edge.z2) / 2,
+                angle: atan2(edge.z2 - edge.z1, edge.x2 - edge.x1), label: label))
         }
         for i in selected {
             let item = rooms[i]
@@ -734,16 +745,16 @@ private struct SurveyModelView: UIViewRepresentable {
                 walls.append(wall)
                 let typed = openings.filter { $0.wallIndex == index }
                 for segment in wall.cut(at: record.openings) {
-                    addWall(segment, bottom: 0, top: height, depth: depth, color: .systemGray5)
+                    addWall(segment, bottom: 0, top: height, depth: depth)
                 }
                 for item in typed {
                     guard let cut = item.symbol(in: record.walls)?.cut else { continue }
                     let sill = min(height, max(0, item.sill))
                     let header = min(height, sill + item.height)
-                    addWall(cut, bottom: 0, top: sill, depth: depth, color: .systemGray5)
-                    addWall(cut, bottom: header, top: height, depth: depth, color: .systemGray5)
+                    addWall(cut, bottom: 0, top: sill, depth: depth)
+                    addWall(cut, bottom: header, top: height, depth: depth)
                     if item.kind.glazed {
-                        addWall(cut, bottom: sill, top: header, depth: depth * 0.12, color: UIColor.systemTeal.withAlphaComponent(0.34))
+                        addWall(cut, bottom: sill, top: header, depth: depth * 0.12, label: "Vetro")
                     }
                 }
             }
@@ -751,22 +762,40 @@ private struct SurveyModelView: UIViewRepresentable {
         if walls.isEmpty {
             walls = record.walls
             for wall in walls.flatMap({ $0.cut(at: record.openings) }) {
-                addWall(wall, bottom: 0, top: 2.7, depth: 0.15, color: .systemGray5)
+                addWall(wall, bottom: 0, top: 2.7, depth: 0.15)
             }
         }
         let furniture = (record.furniture ?? []).filter { !excluding.contains($0.id) && (room == nil || room == $0.roomIndex) }
         for item in furniture {
             guard item.outline.count == 4, let front = item.outline.first,
                   front.length > 0.01, item.outline[1].length > 0.01 else { continue }
-            let geometry = SCNBox(width: front.length, height: item.heightM ?? 0.8,
-                                  length: item.outline[1].length, chamferRadius: 0.015)
-            geometry.firstMaterial?.diffuse.contents = UIColor(red: 0.61, green: 0.72, blue: 0.74, alpha: 1)
-            let node = SCNNode(geometry: geometry)
             let x = item.outline.reduce(0.0) { $0 + $1.x1 } / 4
             let z = item.outline.reduce(0.0) { $0 + $1.z1 } / 4
-            node.position = SCNVector3(x, (item.heightM ?? 0.8) / 2, z)
-            node.eulerAngles.y = Float(-atan2(front.z2 - front.z1, front.x2 - front.x1))
-            node.name = item.name
+            let height = item.heightM ?? 0.8
+            boxes.append(.init(width: front.length, height: height, depth: item.outline[1].length,
+                x: x, y: height / 2, z: z, angle: atan2(front.z2 - front.z1, front.x2 - front.x1),
+                label: "Oggetto_" + item.name))
+        }
+        return (walls, boxes)
+    }
+
+    private func makeScene() -> SCNScene {
+        let scene = SCNScene()
+        let (walls, boxes) = model()
+        for box in boxes {
+            let object = box.label.hasPrefix("Oggetto_")
+            let shape = SCNBox(width: box.width, height: box.height, length: box.depth, chamferRadius: object ? 0.015 : 0)
+            let color: UIColor
+            switch box.label {
+            case "Vetro": color = UIColor.systemTeal.withAlphaComponent(0.34)
+            case "Parete": color = .systemGray5
+            default: color = UIColor(red: 0.61, green: 0.72, blue: 0.74, alpha: 1)
+            }
+            shape.firstMaterial?.diffuse.contents = color
+            let node = SCNNode(geometry: shape)
+            node.position = SCNVector3(box.x, box.y, box.z)
+            node.eulerAngles.y = Float(-box.angle)
+            node.name = box.label
             scene.rootNode.addChildNode(node)
         }
         let xs = walls.flatMap { [$0.x1, $0.x2] }, zs = walls.flatMap { [$0.z1, $0.z2] }

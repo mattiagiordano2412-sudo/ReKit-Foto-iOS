@@ -11,6 +11,9 @@ struct RoomSurveysView: View {
     let roomName: String
     @State private var records: [SurveyRecord] = []
     @State private var scanning = false
+    #if DEBUG && targetEnvironment(simulator)
+    @State private var useSampleScan = false
+    #endif
     @State private var useGuided = true
     @State private var recordVideos = false
     @State private var sketch = false
@@ -45,7 +48,7 @@ struct RoomSurveysView: View {
                 #if DEBUG && targetEnvironment(simulator)
                 if ProcessInfo.processInfo.environment["REKIT_UI_FIXTURE"] == "scan" {
                     Button("Verifica scansione campione") {
-                        draft = Self.simulatedScan()
+                        useSampleScan = true
                         scanning = true
                     }.accessibilityIdentifier("surveyScanFixture")
                 }
@@ -57,7 +60,7 @@ struct RoomSurveysView: View {
             ForEach(records) { record in
                 NavigationLink(record.isDraft == true ? "Riprendi bozza · " + record.name : record.name) {
                     detail(record)
-                }
+                }.accessibilityIdentifier("savedSurvey-\(record.name)")
             }
         }
         .navigationTitle("Disegna rilievo")
@@ -71,11 +74,13 @@ struct RoomSurveysView: View {
         .navigationDestination(isPresented: Binding(get: { newlySaved != nil }, set: { if !$0 { newlySaved = nil } })) {
             if let newlySaved { detail(newlySaved) }
         }
-        .fullScreenCover(isPresented: $scanning, onDismiss: { discardDraft(); completedPlan = nil; appendTarget = nil; reload() }) {
+        .fullScreenCover(isPresented: $scanning, onDismiss: finishPresentation) {
             if let completedPlan {
                 NavigationStack {
                     detail(completedPlan, canScan: false).toolbar {
-                        ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { scanning = false } }
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("Chiudi") { scanning = false }.accessibilityIdentifier("closeSavedScan")
+                        }
                     }
                 }
             } else if let draft {
@@ -87,19 +92,45 @@ struct RoomSurveysView: View {
                     completedPlan = destination
                 } cancel: { discardDraft(); scanning = false }
             } else {
-                NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
-                    switch outcome {
-                    case .success(let measured): draft = measured
-                    case .failure(let error):
-                        scanning = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { problem = error.localizedDescription }
-                    }
-                } cancelled: { scanning = false }.ignoresSafeArea()
+                scannerContent
             }
         }
         .alert("Disegna rilievo", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
+    }
+
+    @ViewBuilder private var scannerContent: some View {
+        #if DEBUG && targetEnvironment(simulator)
+        if useSampleScan {
+            Color.clear.task { draft = Self.simulatedScan() }
+        } else {
+            nativeScanner
+        }
+        #else
+        nativeScanner
+        #endif
+    }
+
+    private var nativeScanner: some View {
+        NativeRoomScanner(firstRoomName: roomName, recordVideos: recordVideos, useGuided: useGuided) { outcome in
+            switch outcome {
+            case .success(let measured): draft = measured
+            case .failure(let error):
+                scanning = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { problem = error.localizedDescription }
+            }
+        } cancelled: { scanning = false }.ignoresSafeArea()
+    }
+
+    private func finishPresentation() {
+        discardDraft()
+        completedPlan = nil
+        appendTarget = nil
+        #if DEBUG && targetEnvironment(simulator)
+        useSampleScan = false
+        #endif
+        reload()
     }
 
     #if DEBUG && targetEnvironment(simulator)
@@ -215,6 +246,7 @@ private struct SurveyReview: View {
     var body: some View {
         NavigationStack {
             Form {
+                SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 SurveyCanvas(walls: (showReference ? draft.walls : drawing.walls).map { $0.transformed(scale: factor) },
                              openings: drawing.openings.map { $0.transformed(scale: factor) },
                              furniture: visibleFurniture,
@@ -238,7 +270,6 @@ private struct SurveyReview: View {
                         }
                     }
                 }
-                SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 if !draft.videos.isEmpty {
                     Label("\(draft.videos.count) video dei locali", systemImage: "video")
                 }
@@ -283,6 +314,7 @@ private struct SurveyReview: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla", action: cancel) }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Salva") { commit(asDraft: false) }.disabled(!canSave)
+                        .accessibilityIdentifier("commitScan")
                 }
             }
         }
@@ -1028,8 +1060,19 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             refreshCaptureButton()
             return
         }
-        let warning = recordVideos && video == nil ? "Il rilievo è disponibile. Il video del locale non è stato salvato." : nil
-        let dialog = UIAlertController(title: "Aggiungi locale alla pianta", message: warning, preferredStyle: .alert)
+        var details: [String] = []
+        if capture != nil {
+            details = SurveyObjectGroup.allCases.compactMap { group in
+                let count = room.furniture.filter { $0.category == group }.count
+                return count > 0 ? "\(group.title): \(count)" : nil
+            }
+            if details.isEmpty { details = ["RoomPlan non ha rilevato oggetti in questo locale."] }
+        }
+        if recordVideos && video == nil {
+            details.append("Il video del locale non è stato salvato.")
+        }
+        let dialog = UIAlertController(title: "Aggiungi locale alla pianta",
+            message: details.isEmpty ? nil : details.joined(separator: "\n"), preferredStyle: .alert)
         dialog.addTextField { field in
             field.placeholder = "Nome di stanza o corridoio"
             field.text = self.scanned.isEmpty && !self.firstRoomName.isEmpty ? self.firstRoomName : "Locale \(self.scanned.count + 1)"

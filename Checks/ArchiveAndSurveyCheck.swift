@@ -97,6 +97,10 @@ import Foundation
                                       unitPrice: Decimal(string: "1.25")!)
         precondition(line.subtotal == Decimal(string: "3.13"))
         precondition(SurveyDrawing.estimateCSV([line]).contains("\"3.13\""))
+        let cube = SurveyModelBox(width: 1, height: 1, depth: 1, x: 0, y: 0.5, z: 0, angle: 0, label: "Parete")
+        let mesh = SurveyDrawing.obj([cube, cube])
+        precondition(mesh.split(separator: "\n").filter { $0.hasPrefix("v ") }.count == 16)
+        precondition(mesh.contains("o Parete_2") && mesh.contains("f 9 10 11 12"))
         let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
         let aligned = SurveySketch.snappedOffset(moving: [left], fixed: [left],
             offset: .init(x: 0.2, z: 0.28), spacing: 0.15)

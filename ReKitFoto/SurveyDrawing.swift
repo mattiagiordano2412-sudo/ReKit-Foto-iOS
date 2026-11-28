@@ -280,6 +280,29 @@ struct SurveyLabel {
     let z: Double
 }
 
+struct SurveyModelBox {
+    let width: Double
+    let height: Double
+    let depth: Double
+    let x: Double
+    let y: Double
+    let z: Double
+    let angle: Double
+    let label: String
+
+    func objVertices() -> [String] {
+        let w = width / 2, h = height / 2, d = depth / 2
+        let bottom = [(-w, -d), (w, -d), (w, d), (-w, d)]
+        return [-h, h].flatMap { offset in
+            bottom.map { px, pz in
+                let worldX = x + px * cos(angle) - pz * sin(angle)
+                let worldZ = z + px * sin(angle) + pz * cos(angle)
+                return "v \(SurveyDrawing.metric(worldX)) \(SurveyDrawing.metric(y + offset)) \(SurveyDrawing.metric(worldZ))"
+            }
+        }
+    }
+}
+
 struct SurveyDrawing {
     let name: String
     let geometry: SurveyGeometry
@@ -342,6 +365,18 @@ struct SurveyDrawing {
 
     static func metric(_ value: Double) -> String {
         String(format: "%.5f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    static func obj(_ boxes: [SurveyModelBox]) -> String {
+        var rows = ["# ReKit Foto | metres; Y axis up"]
+        let outwardFaces = [[1, 2, 3, 4], [8, 7, 6, 5], [5, 6, 2, 1], [6, 7, 3, 2], [7, 8, 4, 3], [8, 5, 1, 4]]
+        for (index, box) in boxes.enumerated() {
+            let safe = box.label.replacingOccurrences(of: "[^A-Za-z0-9_]+", with: "_", options: .regularExpression)
+            rows.append("o \(safe)_\(index + 1)")
+            rows += box.objVertices()
+            rows += outwardFaces.map { face in "f " + face.map { String(index * 8 + $0) }.joined(separator: " ") }
+        }
+        return rows.joined(separator: "\n") + "\n"
     }
 
     func svg() throws -> String {

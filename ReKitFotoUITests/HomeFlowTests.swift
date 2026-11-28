@@ -143,23 +143,25 @@ final class HomeFlowTests: XCTestCase {
         let scan = app.buttons["surveyScanFixture"]
         XCTAssertTrue(scan.waitForExistence(timeout: 6))
         scan.tap()
-        let count = app.descendants(matching: .any)["surveyObjectCount"].firstMatch
-        reveal(count, in: app)
-        XCTAssertTrue(app.staticTexts["2 / 2"].exists)
+        XCTAssertTrue(app.navigationBars["Verifica pianta del piano"].waitForExistence(timeout: 8))
+        let count = app.staticTexts["surveyObjectCount"]
+        XCTAssertTrue(count.waitForExistence(timeout: 6))
+        XCTAssertEqual(count.label, "2 / 2 visibili in pianta")
         let furniture = app.switches["surveyGroup-furniture"]
-        reveal(furniture, in: app)
-        let thumb = furniture.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5))
-        thumb.tap()
-        XCTAssertTrue(app.staticTexts["1 / 2"].waitForExistence(timeout: 5))
-        app.buttons["Salva"].tap()
-        XCTAssertTrue(app.navigationBars["Piano terra"].waitForExistence(timeout: 6))
-        app.buttons["Chiudi"].tap()
-        let saved = app.buttons["Piano terra"]
+        XCTAssertTrue(furniture.waitForExistence(timeout: 6))
+        furniture.coordinate(withNormalizedOffset: CGVector(dx: 0.94, dy: 0.5)).tap()
+        XCTAssertEqual(furniture.value as? String, "0")
+        XCTAssertEqual(count.label, "1 / 2 visibili in pianta")
+        app.buttons["commitScan"].tap()
+        let close = app.buttons["closeSavedScan"]
+        XCTAssertTrue(close.waitForExistence(timeout: 8))
+        close.tap()
+        let saved = app.buttons["savedSurvey-Piano terra"]
         XCTAssertTrue(saved.waitForExistence(timeout: 6))
         saved.tap()
-        let savedCount = app.descendants(matching: .any)["surveyObjectCount"].firstMatch
-        reveal(savedCount, in: app)
-        XCTAssertTrue(app.staticTexts["1 / 2"].exists)
+        let savedCount = app.staticTexts["surveyObjectCount"]
+        XCTAssertTrue(savedCount.waitForExistence(timeout: 6))
+        XCTAssertEqual(savedCount.label, "1 / 2 visibili in pianta")
         attachScreenshot(app, name: "Oggetti della scansione campione")
     }
 
