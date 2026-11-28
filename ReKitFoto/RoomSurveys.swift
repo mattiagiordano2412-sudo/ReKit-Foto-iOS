@@ -612,15 +612,10 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             for surface in surfaces {
                 let line = segment(surface), height = Double(surface.dimensions.y)
                 guard line.length.isFinite, line.length >= 0.1, height.isFinite, height > 0 else { continue }
-                let candidates = walls.enumerated().compactMap { index, wall -> (Int, Double, Double, Double)? in
-                    guard let limits = wall.openingInterval(line), limits.end - limits.start >= line.length * 0.78 else { return nil }
-                    let error = abs((line.x1 - wall.x1) * (wall.z2 - wall.z1) - (line.z1 - wall.z1) * (wall.x2 - wall.x1)) / wall.length
-                    return (index, limits.start, limits.end, error)
-                }
-                guard let best = candidates.min(by: { $0.3 < $1.3 }) else { openings.append(line); continue }
+                guard let best = matchingWall(for: line, in: walls) else { openings.append(line); continue }
                 let sill = Double(surface.transform.columns.3.y) - height / 2 - floor
-                let opening = SurveyOpening(wallIndex: best.0, kind: kind, offset: best.1,
-                                            width: best.2 - best.1, height: height, sill: kind.glazed ? max(0, sill) : 0)
+                let opening = SurveyOpening(wallIndex: best.index, kind: kind, offset: best.start,
+                                            width: best.end - best.start, height: height, sill: kind.glazed ? max(0, sill) : 0)
                 if let cut = opening.symbol(in: walls)?.cut {
                     typed.append(opening)
                     openings.append(cut)
@@ -634,6 +629,26 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         }
         return SurveyDraft(walls: walls, openings: openings, area: area, method: "roomplan-lidar",
                            furniture: capture.objects.compactMap(furniture), specifiedOpenings: typed)
+    }
+
+    private func matchingWall(for aperture: SurveyWall, in walls: [SurveyWall]) -> (index: Int, start: Double, end: Double)? {
+        var match: (index: Int, start: Double, end: Double)?
+        var closest = Double.infinity
+        let minWidth = aperture.length * 0.78
+        for (index, wall) in walls.enumerated() {
+            guard let limits = wall.openingInterval(aperture), limits.end - limits.start >= minWidth else { continue }
+            let relativeX = aperture.x1 - wall.x1
+            let relativeZ = aperture.z1 - wall.z1
+            let wallX = wall.x2 - wall.x1
+            let wallZ = wall.z2 - wall.z1
+            let cross = relativeX * wallZ - relativeZ * wallX
+            let distance = abs(cross) / wall.length
+            if distance < closest {
+                closest = distance
+                match = (index, limits.start, limits.end)
+            }
+        }
+        return match
     }
 
     @available(iOS 17.0, *)
