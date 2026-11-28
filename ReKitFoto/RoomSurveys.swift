@@ -237,7 +237,8 @@ private struct SurveyReview: View {
                 rooms: draft.rooms.map { $0.scaled(factor) },
                 furniture: draft.furniture.map { $0.transformed(scale: factor) },
                 excludedFurniture: excluded, merged: draft.merged?.transformed(scale: factor),
-                videos: draft.videos.isEmpty ? nil : draft.videos, isDraft: asDraft))
+                videos: draft.videos.isEmpty ? nil : draft.videos,
+                specifiedOpenings: draft.specifiedOpenings.map { $0.scaled(factor) }, isDraft: asDraft))
         } catch { self.error = error.localizedDescription }
     }
 
@@ -603,15 +604,36 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private func makeDraft(_ capture: CapturedRoom) -> SurveyDraft {
         let walls = capture.walls.map(segment).filter { $0.length.isFinite && $0.length >= 0.09 }
-        let openings = (capture.doors + capture.windows + capture.openings).map(segment)
-            .filter { $0.length.isFinite && $0.length >= 0.04 }
+        let floorLevels = capture.walls.map { Double($0.transform.columns.3.y - $0.dimensions.y / 2) }.filter(\.isFinite).sorted()
+        let floor = floorLevels.isEmpty ? 0 : floorLevels[floorLevels.count / 2]
+        var typed: [SurveyOpening] = []
+        var openings = capture.openings.map(segment).filter { $0.length.isFinite && $0.length >= 0.04 }
+        for (surfaces, kind) in [(capture.doors, SurveyOpeningKind.door), (capture.windows, SurveyOpeningKind.window)] {
+            for surface in surfaces {
+                let line = segment(surface), height = Double(surface.dimensions.y)
+                guard line.length.isFinite, line.length >= 0.1, height.isFinite, height > 0 else { continue }
+                let candidates = walls.enumerated().compactMap { index, wall -> (Int, Double, Double, Double)? in
+                    guard let limits = wall.openingInterval(line), limits.end - limits.start >= line.length * 0.78 else { return nil }
+                    let error = abs((line.x1 - wall.x1) * (wall.z2 - wall.z1) - (line.z1 - wall.z1) * (wall.x2 - wall.x1)) / wall.length
+                    return (index, limits.start, limits.end, error)
+                }
+                guard let best = candidates.min(by: { $0.3 < $1.3 }) else { openings.append(line); continue }
+                let sill = Double(surface.transform.columns.3.y) - height / 2 - floor
+                let opening = SurveyOpening(wallIndex: best.0, kind: kind, offset: best.1,
+                                            width: best.2 - best.1, height: height, sill: kind.glazed ? max(0, sill) : 0)
+                if let cut = opening.symbol(in: walls)?.cut {
+                    typed.append(opening)
+                    openings.append(cut)
+                } else { openings.append(line) }
+            }
+        }
         var area = closedArea(walls)
         if #available(iOS 17.0, *) {
             let measuredArea = capture.floors.reduce(0.0) { $0 + floorArea($1) }
             if measuredArea.isFinite, measuredArea > 0 { area = measuredArea }
         }
         return SurveyDraft(walls: walls, openings: openings, area: area, method: "roomplan-lidar",
-                           furniture: capture.objects.compactMap(furniture))
+                           furniture: capture.objects.compactMap(furniture), specifiedOpenings: typed)
     }
 
     @available(iOS 17.0, *)
@@ -818,7 +840,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             wall.transformed(originX: origin.x1, originZ: origin.z1)
         }
         var walls: [SurveyWall] = [], openings: [SurveyWall] = [], rooms: [SurveySpace] = []
-        var objects: [SurveyFurniture] = []
+        var objects: [SurveyFurniture] = [], typed: [SurveyOpening] = []
         for (index, item) in scanned.enumerated() {
             var draft = item.draft
             if let capture = item.capture, let adjusted = refined[capture.identifier] {
@@ -827,6 +849,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             }
             rooms.append(SurveySpace(name: item.name, wallStart: walls.count, wallCount: draft.walls.count,
                 method: draft.method, areaM2: draft.area, openingStart: openings.count, openingCount: draft.openings.count))
+            let wallOffset = walls.count
+            typed += draft.specifiedOpenings.map { aperture in
+                var shifted = aperture
+                shifted.wallIndex += wallOffset
+                return shifted
+            }
             walls.append(contentsOf: draft.walls.map(relative))
             openings.append(contentsOf: draft.openings.map(relative))
             for object in draft.furniture {
@@ -843,7 +871,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         return SurveyDraft(walls: walls, openings: openings, area: area,
             method: lidar == nil ? "arkit-house" : "roomplan-lidar-house", rooms: rooms, furniture: objects,
             merged: merged?.transformed(originX: origin.x1, originZ: origin.z1),
-            videos: clips, temporaryVideoFolder: clips.isEmpty ? nil : recordingFolder)
+            specifiedOpenings: typed, videos: clips, temporaryVideoFolder: clips.isEmpty ? nil : recordingFolder)
     }
 
     private func finish(_ result: Result<SurveyDraft, Error>) {

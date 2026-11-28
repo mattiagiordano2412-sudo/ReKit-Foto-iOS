@@ -78,6 +78,7 @@ struct SurveyDraft: Identifiable {
     var rooms: [SurveySpace] = []
     var furniture: [SurveyFurniture] = []
     var merged: SurveyGeometry?
+    var specifiedOpenings: [SurveyOpening] = []
     var videos: [SurveyClip] = []
     var temporaryVideoFolder: URL?
 }
@@ -96,10 +97,11 @@ struct SurveySpace: Codable {
     let areaM2: Double?
     var openingStart: Int?
     var openingCount: Int?
+    var raiTarget: Int?
 
     func scaled(_ factor: Double) -> SurveySpace {
         SurveySpace(name: name, wallStart: wallStart, wallCount: wallCount, method: method,
-                    areaM2: areaM2.map { $0 * factor * factor }, openingStart: openingStart, openingCount: openingCount)
+                    areaM2: areaM2.map { $0 * factor * factor }, openingStart: openingStart, openingCount: openingCount, raiTarget: raiTarget)
     }
 
     func center(in walls: [SurveyWall]) -> (Double, Double)? {
@@ -175,7 +177,7 @@ struct SurveyRecord: Codable, Identifiable {
         result.openings += source.openings.map { $0.transformed(originX: -dx) }
         let newRooms = (source.rooms ?? []).map { room in
             SurveySpace(name: room.name, wallStart: room.wallStart + wallShift, wallCount: room.wallCount, method: room.method,
-                        areaM2: room.areaM2, openingStart: room.openingStart.map { $0 + openingShift }, openingCount: room.openingCount)
+                        areaM2: room.areaM2, openingStart: room.openingStart.map { $0 + openingShift }, openingCount: room.openingCount, raiTarget: room.raiTarget)
         }
         result.rooms = (rooms ?? []) + newRooms
         result.furniture = (furniture ?? []) + (source.furniture ?? []).map { item in
@@ -296,6 +298,15 @@ struct SurveyOpening: Codable, Identifiable {
     var reverseHinge = false
     var reverseSwing = false
     var leaves = 1
+
+    func scaled(_ factor: Double) -> SurveyOpening {
+        var item = self
+        item.offset *= factor
+        item.width *= factor
+        item.height *= factor
+        item.sill *= factor
+        return item
+    }
 
     func symbol(in walls: [SurveyWall]) -> SurveyOpeningSymbol? {
         guard walls.indices.contains(wallIndex), walls[wallIndex].length > 0.001 else { return nil }

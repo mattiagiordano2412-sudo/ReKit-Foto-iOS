@@ -97,7 +97,18 @@ struct SurveyPlanEditor: View {
                 Picker("Locale", selection: $roomIndex) {
                     ForEach(rooms.indices, id: \.self) { index in Text(rooms[index].name).tag(index) }
                 }
-                if rooms.indices.contains(roomIndex) { rai(rooms[roomIndex]) }
+                if rooms.indices.contains(roomIndex) {
+                    rai(rooms[roomIndex])
+                    Picker("Rapporto minimo RAI", selection: Binding(
+                        get: { record.rooms?[roomIndex].raiTarget ?? 8 },
+                        set: { value in
+                            guard record.rooms?[roomIndex].raiTarget != value else { return }
+                            update(clearMerged: false) { $0.rooms?[roomIndex].raiTarget = value }
+                        })) {
+                        Text("1 / 8").tag(8)
+                        Text("1 / 10").tag(10)
+                    }.pickerStyle(.segmented)
+                }
                 DisclosureGroup("Sposta, ruota o unisci locali", isExpanded: $showMove) {
                     TextField("Sposta X (m)", text: $offsetX).keyboardType(.numbersAndPunctuation)
                     TextField("Sposta Y (m)", text: $offsetZ).keyboardType(.numbersAndPunctuation)
@@ -118,11 +129,12 @@ struct SurveyPlanEditor: View {
     private func rai(_ room: SurveySpace) -> some View {
         let indices = room.wallStart..<(room.wallStart + room.wallCount)
         let glazed = typed.filter { $0.kind.glazed && indices.contains($0.wallIndex) }.reduce(0.0) { $0 + $1.width * $1.height }
+        let target = room.raiTarget ?? 8
         return VStack(alignment: .leading, spacing: 5) {
             if let area = room.areaM2, area > 0 {
                 Text("Pavimento \(area.formatted(.number.precision(.fractionLength(2)))) m²")
                 Text("Superficie finestrata inserita \(glazed.formatted(.number.precision(.fractionLength(2)))) m²")
-                Text("Rapporto \((glazed / area).formatted(.percent.precision(.fractionLength(1)))) · 1/8: \(glazed >= area / 8 ? "raggiunto" : "inferiore") · 1/10: \(glazed >= area / 10 ? "raggiunto" : "inferiore")")
+                Text("Rapporto \((glazed / area).formatted(.percent.precision(.fractionLength(1)))) · 1/\(target) \(glazed >= area / Double(target) ? "raggiunto" : "inferiore")")
             } else {
                 Text("Superficie del locale non disponibile.")
             }
@@ -134,11 +146,11 @@ struct SurveyPlanEditor: View {
         return result
     }
 
-    private func update(_ change: (inout SurveyRecord) -> Void) {
+    private func update(clearMerged: Bool = true, _ change: (inout SurveyRecord) -> Void) {
         history.append(record)
         var updated = record
         change(&updated)
-        updated.merged = nil
+        if clearMerged { updated.merged = nil }
         record = updated
         error = ""
     }
@@ -212,7 +224,7 @@ struct SurveyPlanEditor: View {
                 plan.rooms = rooms.map { room in
                     guard range.contains(room.wallStart), let area = closedArea(Array(updated[room.wallStart..<(room.wallStart + room.wallCount)])) else { return room }
                     return SurveySpace(name: room.name, wallStart: room.wallStart, wallCount: room.wallCount,
-                                       method: room.method, areaM2: area, openingStart: room.openingStart, openingCount: room.openingCount)
+                                       method: room.method, areaM2: area, openingStart: room.openingStart, openingCount: room.openingCount, raiTarget: room.raiTarget)
                 }
                 let areas = plan.rooms?.compactMap(\.areaM2) ?? []
                 plan.areaM2 = areas.count == rooms.count ? areas.reduce(0, +) : nil
