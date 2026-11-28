@@ -89,6 +89,14 @@ import Foundation
         let visible = try loadedFurniture.drawing(room: nil, excluding: loadedFurniture.excludedFurniture ?? [])
         precondition(visible.furniture.map(\.id) == [furniture.id] && visible.dxf().contains("ARREDI"))
         precondition(visible.furniture.first?.confidence == "Alta" && visible.furniture.first?.category == .furniture)
+        let svg = try visible.svg()
+        precondition(svg.contains("<svg") && svg.contains("<line"))
+        let csv = visible.measurementsCSV(rooms: [room], total: 10)
+        precondition(csv.contains("Divano") && !csv.contains("Lavabo"))
+        let line = SurveyEstimateItem(description: "Imbiancatura", unit: "m²", quantity: Decimal(string: "2.5")!,
+                                      unitPrice: Decimal(string: "1.25")!)
+        precondition(line.subtotal == Decimal(string: "3.13"))
+        precondition(SurveyDrawing.estimateCSV([line]).contains("\"3.13\""))
         let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)
         let aligned = SurveySketch.snappedOffset(moving: [left], fixed: [left],
             offset: .init(x: 0.2, z: 0.28), spacing: 0.15)

@@ -42,6 +42,12 @@ struct SurveyDetail: View {
         if let roomIndex, let rooms = record.rooms, rooms.indices.contains(roomIndex) { return rooms[roomIndex].areaM2 }
         return record.areaM2
     }
+
+    private var exportRooms: [SurveySpace] {
+        let rooms = record.rooms ?? []
+        if let roomIndex, rooms.indices.contains(roomIndex) { return [rooms[roomIndex]] }
+        return rooms
+    }
     private var excluded: Set<UUID> { record.excludedFurniture ?? [] }
 
     private var furnitureVisibility: Binding<Set<UUID>> {
@@ -74,6 +80,9 @@ struct SurveyDetail: View {
                 }
             }
             if saveEdits != nil {
+                Button { sheet = .documentation } label: {
+                    Label("Note e preventivo", systemImage: "list.clipboard")
+                }.accessibilityIdentifier("surveyDocumentation")
                 Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }.accessibilityIdentifier("editPlan")
                 Button("Disegna un altro locale") { sketchRoom = true }.accessibilityIdentifier("addDrawingRoom")
                 if let onScan { Button("Rileva un nuovo locale") { onScan(record) } }
@@ -106,6 +115,15 @@ struct SurveyDetail: View {
                     }
                 }
             }
+            Section("Esporta planimetria") {
+                ForEach(SurveyPlanFormat.allCases) { format in
+                    Button {
+                        export(format) { sheet = .share($0) }
+                    } label: {
+                        Label(format.title, systemImage: format.icon)
+                    }.accessibilityIdentifier("surveyExport-\(format.rawValue)")
+                }
+            }.disabled(drawing == nil)
             Section("Esporta DXF") {
                 Button {
                     export { sheet = .share($0) }
@@ -138,6 +156,12 @@ struct SurveyDetail: View {
         }
         .sheet(item: $sheet) { presentation in
             switch presentation {
+            case .documentation:
+                SurveyDocumentationView(plan: record) { updated in
+                    try saveEdits?(updated)
+                    record = updated
+                    sheet = nil
+                }
             case .model:
                 NavigationStack {
                     SurveyModelView(record: record, room: roomIndex, excluding: excluded)
@@ -165,7 +189,7 @@ struct SurveyDetail: View {
                 }, cancelled: { sheet = nil })
             }
         }
-        .alert("Esportazione DXF", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
+        .alert("Rilievo", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
     }
@@ -176,11 +200,12 @@ struct SurveyDetail: View {
     }
 
     private enum Presentation: Identifiable {
-        case model, edit, video(URL), share(URL), save(URL), folder(URL?)
+        case model, edit, documentation, video(URL), share(URL), save(URL), folder(URL?)
         var id: String {
             switch self {
             case .model: return "model"
             case .edit: return "edit"
+            case .documentation: return "documentation"
             case .video(let file): return file.lastPathComponent
             case .share: return "share"
             case .save: return "save"
@@ -189,11 +214,15 @@ struct SurveyDetail: View {
         }
     }
 
-    private func export(_ send: (URL) -> Void) {
+    private func export(_ format: SurveyPlanFormat? = nil, _ send: (URL) -> Void) {
         status = ""
         do {
             let drawing = try record.drawing(room: roomIndex, excluding: excluded)
-            send(try drawing.exportDXF())
+            if let format {
+                send(try format.export(drawing, rooms: exportRooms, area: roomArea))
+            } else {
+                send(try drawing.exportDXF())
+            }
         } catch { problem = error.localizedDescription }
     }
 
@@ -228,6 +257,307 @@ struct SurveyDetail: View {
                 }
             }
         }
+    }
+}
+
+private enum SurveyPlanFormat: String, CaseIterable, Identifiable {
+    case pdf, png, jpg, svg, csv
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .pdf: return "Planimetria PDF"
+        case .png: return "Immagine PNG"
+        case .jpg: return "Immagine JPG"
+        case .svg: return "Disegno vettoriale SVG"
+        case .csv: return "Tabella misure CSV"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .png, .jpg: return "photo"
+        case .csv: return "tablecells"
+        default: return "doc"
+        }
+    }
+
+    func export(_ drawing: SurveyDrawing, rooms: [SurveySpace], area: Double?) throws -> URL {
+        let file = try drawing.exportURL(extension: rawValue)
+        switch self {
+        case .csv:
+            try drawing.measurementsCSV(rooms: rooms, total: area).write(to: file, atomically: true, encoding: .utf8)
+        case .svg:
+            try drawing.svg().write(to: file, atomically: true, encoding: .utf8)
+        case .pdf:
+            let bounds = CGRect(x: 0, y: 0, width: 842, height: 595)
+            try UIGraphicsPDFRenderer(bounds: bounds).writePDF(to: file) { renderer in
+                renderer.beginPage()
+                draw(drawing, area: area, in: bounds, context: renderer.cgContext)
+            }
+        case .png, .jpg:
+            let bounds = CGRect(x: 0, y: 0, width: 1200, height: 850)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            format.opaque = true
+            let image = UIGraphicsImageRenderer(size: bounds.size, format: format).image { renderer in
+                draw(drawing, area: area, in: bounds, context: renderer.cgContext)
+            }
+            guard let data = self == .png ? image.pngData() : image.jpegData(compressionQuality: 0.9) else {
+                throw SurveyError(message: "Non è stato possibile creare l’immagine.")
+            }
+            try data.write(to: file, options: .atomic)
+        }
+        return file
+    }
+
+    private func draw(_ drawing: SurveyDrawing, area: Double?, in bounds: CGRect, context: CGContext) {
+        UIColor.white.setFill()
+        context.fill(bounds)
+        func label(_ value: String, x: CGFloat, y: CGFloat, size: CGFloat, bold: Bool = false) {
+            (value as NSString).draw(at: CGPoint(x: x, y: y), withAttributes: [
+                .foregroundColor: UIColor(red: 0.10, green: 0.17, blue: 0.20, alpha: 1),
+                .font: bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size)
+            ])
+        }
+        label(drawing.name, x: 44, y: 26, size: 24, bold: true)
+        if let area {
+            label("Superficie \(area.formatted(.number.precision(.fractionLength(2)))) m²", x: 44, y: 60, size: 13)
+        }
+        let layers = drawing.planLayers
+        let segments = layers.flatMap(\.segments)
+        guard let minX = segments.flatMap({ [$0.x1, $0.x2] }).min(),
+              let maxX = segments.flatMap({ [$0.x1, $0.x2] }).max(),
+              let minZ = segments.flatMap({ [$0.z1, $0.z2] }).min(),
+              let maxZ = segments.flatMap({ [$0.z1, $0.z2] }).max(),
+              [minX, maxX, minZ, maxZ].allSatisfy(\.isFinite) else { return }
+        let width = CGFloat(maxX - minX), height = CGFloat(maxZ - minZ)
+        let scale = min((bounds.width - 112) / max(width, 0.1), (bounds.height - 180) / max(height, 0.1))
+        let left = (bounds.width - width * scale) / 2
+        let top = 84 + (bounds.height - 160 - height * scale) / 2
+        func point(_ x: Double, _ z: Double) -> CGPoint {
+            CGPoint(x: left + CGFloat(x - minX) * scale, y: top + CGFloat(z - minZ) * scale)
+        }
+        let colors: [UIColor] = [.black, .systemTeal, .systemBlue, .darkGray]
+        for (index, layer) in layers.enumerated() {
+            context.setStrokeColor(colors[index].cgColor)
+            context.setLineWidth(index == 0 ? 2.5 : 1.3)
+            for line in layer.segments {
+                context.move(to: point(line.x1, line.z1))
+                context.addLine(to: point(line.x2, line.z2))
+            }
+            context.strokePath()
+        }
+        for room in drawing.labels {
+            let location = point(room.x, room.z)
+            label(room.name, x: location.x, y: location.y, size: 11, bold: true)
+        }
+        let bar = [10.0, 5, 2, 1, 0.5, 0.2, 0.1].first { CGFloat($0) * scale <= 130 } ?? 0.1
+        let y = bounds.height - 42
+        let barWidth = CGFloat(bar) * scale
+        context.setStrokeColor(UIColor.darkGray.cgColor)
+        context.setLineWidth(2)
+        context.move(to: CGPoint(x: 44, y: y))
+        context.addLine(to: CGPoint(x: 44 + barWidth, y: y))
+        context.strokePath()
+        label("\(bar.formatted()) m", x: 44, y: y + 5, size: 10)
+    }
+}
+
+private struct SurveyDocumentationView: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var notes: [SurveyNote]
+    @State private var items: [SurveyEstimateItem]
+    @State private var note = ""
+    @State private var room = -1
+    @State private var description = ""
+    @State private var unit = "m²"
+    @State private var quantity = "1"
+    @State private var price = ""
+    @State private var error = ""
+    @State private var export: Export?
+    @State private var editing: UUID?
+    let plan: SurveyRecord
+    let save: (SurveyRecord) throws -> Void
+
+    private struct Export: Identifiable {
+        let url: URL
+        var id: URL { url }
+    }
+
+    init(plan: SurveyRecord, save: @escaping (SurveyRecord) throws -> Void) {
+        self.plan = plan; self.save = save
+        _notes = State(initialValue: plan.notes ?? [])
+        _items = State(initialValue: plan.estimate ?? [])
+    }
+
+    private var rooms: [SurveySpace] { plan.rooms ?? [] }
+    private var total: Decimal { items.reduce(.zero) { $0 + $1.subtotal } }
+    private var drawing: SurveyDrawing? { try? plan.drawing(room: nil, excluding: plan.excludedFurniture ?? []) }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                notesSection
+                estimateSection
+                Section("Esporta documentazione") {
+                    Button("Report PDF") { shareReport() }.disabled(drawing == nil)
+                    Button("Preventivo CSV") { shareEstimate() }.disabled(items.isEmpty || drawing == nil)
+                }
+                if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle("Note e preventivo")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Salva") {
+                        do {
+                            var updated = plan
+                            updated.notes = notes
+                            updated.estimate = items
+                            try save(updated)
+                        } catch { self.error = error.localizedDescription }
+                    }
+                }
+            }
+            .sheet(item: $export) { file in SurveyShareSheet(file: file.url) { export = nil } }
+        }
+    }
+
+    private var notesSection: some View {
+        Section("Note del rilievo") {
+            if !rooms.isEmpty {
+                Picker("Riferimento", selection: $room) {
+                    Text("Intera planimetria").tag(-1)
+                    ForEach(rooms.indices, id: \.self) { Text(rooms[$0].name).tag($0) }
+                }
+            }
+            TextField("Nuova nota", text: $note, axis: .vertical).accessibilityIdentifier("surveyNote")
+            Button("Aggiungi nota") {
+                let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !text.isEmpty else { return }
+                notes.append(.init(roomIndex: room < 0 ? nil : room, text: text))
+                note = ""
+            }.disabled(note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            ForEach(notes) { item in
+                VStack(alignment: .leading) {
+                    Text(roomName(item)).font(.caption).foregroundStyle(.secondary)
+                    Text(item.text)
+                }
+            }.onDelete { notes.remove(atOffsets: $0) }
+        }
+    }
+
+    private var estimateSection: some View {
+        Section("Preventivo") {
+            ForEach(items) { item in
+                Button {
+                    editing = item.id
+                    description = item.description
+                    unit = item.unit
+                    quantity = String(describing: item.quantity)
+                    price = String(describing: item.unitPrice)
+                } label: {
+                    LabeledContent(item.description, value: item.subtotal.formatted(.currency(code: "EUR")))
+                }
+            }.onDelete { offsets in
+                if offsets.contains(where: { items[$0].id == editing }) { resetLine() }
+                items.remove(atOffsets: offsets)
+            }
+            TextField("Descrizione della voce", text: $description).accessibilityIdentifier("estimateDescription")
+            TextField("Unità di misura", text: $unit)
+            TextField("Quantità", text: $quantity).keyboardType(.decimalPad)
+            TextField("Prezzo unitario (€)", text: $price).keyboardType(.decimalPad)
+            if let area = plan.areaM2, area > 0 {
+                Button("Usa la superficie della pianta") {
+                    unit = "m²"
+                    quantity = SurveyDrawing.metric(area)
+                }
+            }
+            Button(editing == nil ? "Aggiungi voce" : "Aggiorna voce", action: addLine)
+            if editing != nil { Button("Annulla modifica", action: resetLine) }
+            LabeledContent("Totale", value: total.formatted(.currency(code: "EUR")))
+        }
+    }
+
+    private func resetLine() {
+        description = ""; unit = "m²"; quantity = "1"; price = ""; editing = nil
+    }
+
+    private func addLine() {
+        func decimal(_ text: String) -> Decimal? {
+            let plain = text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: ".")
+            guard plain.range(of: #"^[0-9]{1,8}(\.[0-9]{1,5})?$"#, options: .regularExpression) != nil else { return nil }
+            return Decimal(string: plain, locale: Locale(identifier: "en_US_POSIX"))
+        }
+        let label = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let measure = unit.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !label.isEmpty, !measure.isEmpty, let count = decimal(quantity), count > 0, let rate = decimal(price) else {
+            error = "Inserisci descrizione, unità, quantità positiva e prezzo in euro."
+            return
+        }
+        let line = SurveyEstimateItem(id: editing ?? UUID(), description: label, unit: measure, quantity: count, unitPrice: rate)
+        if let index = items.firstIndex(where: { $0.id == line.id }) { items[index] = line }
+        else { items.append(line) }
+        resetLine()
+        error = ""
+    }
+
+    private func roomName(_ note: SurveyNote) -> String {
+        guard let index = note.roomIndex, rooms.indices.contains(index) else { return "Intera planimetria" }
+        return rooms[index].name
+    }
+
+    private func shareEstimate() {
+        guard let drawing else { return }
+        do {
+            let url = try drawing.exportURL(extension: "csv")
+            try SurveyDrawing.estimateCSV(items).write(to: url, atomically: true, encoding: .utf8)
+            export = Export(url: url)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func shareReport() {
+        guard let drawing else { return }
+        do {
+            let url = try drawing.exportURL(extension: "pdf")
+            let page = CGRect(x: 0, y: 0, width: 595, height: 842)
+            try UIGraphicsPDFRenderer(bounds: page).writePDF(to: url) { renderer in
+                renderer.beginPage()
+                var y: CGFloat = 44
+                func paragraph(_ text: String, size: CGFloat = 12, bold: Bool = false) {
+                    let attributes: [NSAttributedString.Key: Any] = [
+                        .font: bold ? UIFont.boldSystemFont(ofSize: size) : UIFont.systemFont(ofSize: size),
+                        .foregroundColor: UIColor.black
+                    ]
+                    var tail = text[...]
+                    while !tail.isEmpty {
+                        let end = tail.index(tail.startIndex, offsetBy: 360, limitedBy: tail.endIndex) ?? tail.endIndex
+                        let block = String(tail[..<end]) as NSString
+                        let maxWidth = page.width - 88
+                        let height = ceil(block.boundingRect(with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+                            options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes, context: nil).height)
+                        if y + height > page.height - 44 { renderer.beginPage(); y = 44 }
+                        block.draw(with: CGRect(x: 44, y: y, width: maxWidth, height: height + 2),
+                                   options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: attributes, context: nil)
+                        y += height + 8
+                        tail = tail[end...]
+                    }
+                }
+                paragraph(plan.name, size: 23, bold: true)
+                if let area = plan.areaM2 { paragraph("Superficie: \(area.formatted(.number.precision(.fractionLength(2)))) m²") }
+                if !notes.isEmpty { paragraph("Note del rilievo", size: 15, bold: true) }
+                for note in notes { paragraph("\(roomName(note)): \(note.text)") }
+                if !items.isEmpty {
+                    paragraph("Preventivo", size: 15, bold: true)
+                    for item in items {
+                        paragraph("\(item.description) · \(item.quantity) \(item.unit) × \(item.unitPrice.formatted(.currency(code: "EUR"))) = \(item.subtotal.formatted(.currency(code: "EUR")))")
+                    }
+                    paragraph("Totale \(total.formatted(.currency(code: "EUR")))", bold: true)
+                }
+            }
+            export = Export(url: url)
+        } catch { self.error = error.localizedDescription }
     }
 }
 

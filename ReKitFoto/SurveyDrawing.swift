@@ -154,6 +154,27 @@ struct SurveySpace: Codable {
     }
 }
 
+struct SurveyNote: Codable, Identifiable {
+    var id = UUID()
+    var roomIndex: Int?
+    var text: String
+}
+
+struct SurveyEstimateItem: Codable, Identifiable {
+    var id = UUID()
+    var description: String
+    var unit: String
+    var quantity: Decimal
+    var unitPrice: Decimal
+
+    var subtotal: Decimal {
+        var exact = quantity * unitPrice
+        var rounded = Decimal()
+        NSDecimalRound(&rounded, &exact, 2, .plain)
+        return rounded
+    }
+}
+
 struct SurveyRecord: Codable, Identifiable {
     struct Calibration: Codable {
         let wall: Int
@@ -178,6 +199,8 @@ struct SurveyRecord: Codable, Identifiable {
     var specifiedOpenings: [SurveyOpening]?
     var isDraft: Bool?
     var includedSources: Set<String>?
+    var notes: [SurveyNote]?
+    var estimate: [SurveyEstimateItem]?
 
     func drawing(room index: Int?, excluding: Set<UUID>) throws -> SurveyDrawing {
         let visible = (furniture ?? []).filter { !excluding.contains($0.id) }
@@ -227,6 +250,11 @@ struct SurveyRecord: Codable, Identifiable {
             return moved
         }
         result.excludedFurniture = (excludedFurniture ?? []).union(source.excludedFurniture ?? [])
+        if let sourceNotes = source.notes, !sourceNotes.isEmpty {
+            result.notes = (notes ?? []) + sourceNotes.map { note in
+                SurveyNote(roomIndex: note.roomIndex.map { $0 + roomShift }, text: note.text)
+            }
+        }
         result.specifiedOpenings = (specifiedOpenings ?? []) + (source.specifiedOpenings ?? []).map { opening in
             var moved = opening
             moved.id = UUID()
@@ -260,14 +288,84 @@ struct SurveyDrawing {
     var symbols: [SurveyOpeningSymbol] = []
 
     func exportDXF() throws -> URL {
+        let file = try exportURL(extension: "dxf")
+        try dxf().write(to: file, atomically: true, encoding: .ascii)
+        return file
+    }
+
+    func exportURL(extension suffix: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ReKit-Planimetrie", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let sanitized = name.replacingOccurrences(of: "[^A-Za-z0-9_-]+", with: "-", options: .regularExpression)
             .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
         let label = sanitized.isEmpty ? "Planimetria" : String(sanitized.prefix(45))
-        let file = dir.appendingPathComponent("ReKit-\(label)-\(UUID().uuidString.prefix(8)).dxf")
-        try dxf().write(to: file, atomically: true, encoding: .ascii)
-        return file
+        return dir.appendingPathComponent("ReKit-\(label)-\(UUID().uuidString.prefix(8)).\(suffix)")
+    }
+
+    var planLayers: [(name: String, segments: [SurveyWall])] {
+        let cuts = geometry.openings + symbols.map(\.cut)
+        return [
+            ("Muri", geometry.walls.flatMap { $0.cut(at: cuts) }),
+            ("Aperture", geometry.openings),
+            ("Porte e finestre", symbols.flatMap(\.geometry)),
+            ("Oggetti", furniture.flatMap(\.outline))
+        ]
+    }
+
+    func measurementsCSV(rooms: [SurveySpace], total: Double?) -> String {
+        let areas = rooms.map { ["Locale", $0.name, $0.areaM2.map { Self.metric($0) } ?? "", "m²"] }
+        let lengths = geometry.walls.enumerated().map { ["Parete", String($0.offset + 1), Self.metric($0.element.length), "m"] }
+        let objects = furniture.map { ["Oggetto", $0.name, "", ""] }
+        return Self.csv([["Tipo", "Nome", "Valore", "Unità"], ["Pianta", name, total.map { Self.metric($0) } ?? "", "m²"]]
+            + areas + lengths + objects)
+    }
+
+    static func estimateCSV(_ items: [SurveyEstimateItem]) -> String {
+        let rows = items.map { item in
+            [item.description, item.unit, String(describing: item.quantity), String(describing: item.unitPrice),
+             String(describing: item.subtotal)]
+        }
+        let total = items.reduce(Decimal(0)) { $0 + $1.subtotal }
+        return csv([["Voce", "Unità", "Quantità", "Prezzo unitario EUR", "Importo EUR"]]
+            + rows + [["Totale EUR", "", "", "", String(describing: total)]])
+    }
+
+    private static func csv(_ rows: [[String]]) -> String {
+        rows.map { row in
+            row.map { cell in
+                let head = cell.trimmingCharacters(in: .whitespacesAndNewlines).first
+                let escaped = head.map { "=+-@".contains($0) } == true ? "'" + cell : cell
+                return "\"" + escaped.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+            }.joined(separator: ",")
+        }.joined(separator: "\r\n") + "\r\n"
+    }
+
+    static func metric(_ value: Double) -> String {
+        String(format: "%.5f", locale: Locale(identifier: "en_US_POSIX"), value)
+    }
+
+    func svg() throws -> String {
+        let points = planLayers.flatMap(\.segments).flatMap { [SurveyPoint(x: $0.x1, z: $0.z1), SurveyPoint(x: $0.x2, z: $0.z2)] }
+        guard let minX = points.map(\.x).min(), let maxX = points.map(\.x).max(),
+              let minZ = points.map(\.z).min(), let maxZ = points.map(\.z).max(),
+              [minX, maxX, minZ, maxZ].allSatisfy(\.isFinite) else { throw SurveyError(message: "La pianta è vuota.") }
+        let f = Self.metric
+        let width = maxX - minX + 0.8, height = maxZ - minZ + 0.8
+        let colors = ["#17252D", "#118378", "#2463A0", "#65747D"]
+        func escape(_ text: String) -> String {
+            text.unicodeScalars.filter { $0.value >= 32 }.map(String.init).joined()
+                .replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;")
+                .replacingOccurrences(of: ">", with: "&gt;")
+        }
+        var parts = ["<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"\(f(minX - 0.4)) \(f(minZ - 0.4)) \(f(width)) \(f(height))\" width=\"\(f(width * 100))px\" height=\"\(f(height * 100))px\">",
+                     "<title>\(escape(name))</title>"]
+        for (index, layer) in planLayers.enumerated() {
+            parts.append("<g fill=\"none\" stroke=\"\(colors[index])\" stroke-width=\"0.025\">")
+            parts += layer.segments.map { "<line x1=\"\(f($0.x1))\" y1=\"\(f($0.z1))\" x2=\"\(f($0.x2))\" y2=\"\(f($0.z2))\"/>" }
+            parts.append("</g>")
+        }
+        parts += labels.map { "<text x=\"\(f($0.x))\" y=\"\(f($0.z))\" font-size=\"0.15\" text-anchor=\"middle\">\(escape($0.name))</text>" }
+        return (parts + ["</svg>"]).joined(separator: "\n")
     }
 
     func dxf() -> String {
