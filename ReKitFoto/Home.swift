@@ -30,6 +30,7 @@ struct Home: View {
     @State private var recorder: AVAudioRecorder?
     @State private var recording: VoiceCapture?
     @State private var sendAfterLink = false
+    @State private var pendingPhotoSelection: Set<String>?
 
     private enum FileChoice {
         case catalog, photos, cover(String), folder
@@ -130,7 +131,7 @@ struct Home: View {
                     do { try archive.deleteProject(item); reload() }
                     catch { reload(); message = error.localizedDescription }
                 }
-            } message: { Text("Vengono rimossi catalogo, foto, note e rilievi locali di questo cantiere.") }
+            } message: { _ in Text("Vengono rimossi catalogo, foto, note e rilievi locali di questo cantiere.") }
         }
     }
 
@@ -209,7 +210,7 @@ struct Home: View {
         card("Esportazione") {
             action("Condividi ZIP") { sheet = .chooseExport(false) }
             action("Salva ZIP in una cartella") { sheet = .chooseExport(true) }
-            action("Collega cartella Revit") { selectFile(.folder) }
+            action("Collega cartella Revit") { sendAfterLink = false; pendingPhotoSelection = nil; selectFile(.folder) }
         }.disabled(project == nil || busy || recorder != nil)
     }
 
@@ -325,7 +326,11 @@ struct Home: View {
                 defer { if access { first.stopAccessingSecurityScopedResource() } }
                 let bookmark = try first.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
                 UserDefaults.standard.set(bookmark, forKey: photosFolderKey)
-                if sendAfterLink { sendAfterLink = false; sendToRevit() }
+                if sendAfterLink {
+                    let selection = pendingPhotoSelection
+                    sendAfterLink = false; pendingPhotoSelection = nil
+                    sendToRevit(selection)
+                }
                 else { message = "Cartella Revit collegata." }
             case .cover(let id):
                 let image = try scopedImage(first)
@@ -454,6 +459,7 @@ struct Home: View {
         guard let project else { return }
         guard let bookmark = UserDefaults.standard.data(forKey: photosFolderKey) else {
             sendAfterLink = true
+            pendingPhotoSelection = ids
             afterClosing { selectFile(.folder) }
             return
         }

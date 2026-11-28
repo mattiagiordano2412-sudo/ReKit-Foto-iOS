@@ -4,8 +4,9 @@ import UIKit
 import AVKit
 
 struct SurveyDetail: View {
-    let record: SurveyRecord
+    @State private var record: SurveyRecord
     let videoFolder: URL
+    let saveEdits: ((SurveyRecord) throws -> Void)?
     @State private var room = -1
     @State private var excluded: Set<UUID>
     @State private var sheet: Presentation?
@@ -13,8 +14,9 @@ struct SurveyDetail: View {
     @State private var status = ""
     @State private var delivering = false
 
-    init(record: SurveyRecord, videoFolder: URL) {
-        self.record = record
+    init(record: SurveyRecord, videoFolder: URL, saveEdits: ((SurveyRecord) throws -> Void)? = nil) {
+        _record = State(initialValue: record)
+        self.saveEdits = saveEdits
         self.videoFolder = videoFolder
         _excluded = State(initialValue: record.excludedFurniture ?? [])
     }
@@ -34,7 +36,7 @@ struct SurveyDetail: View {
         Form {
             if let drawing {
                 SurveyCanvas(walls: drawing.geometry.walls, openings: drawing.geometry.openings,
-                             furniture: drawing.furniture).frame(height: 260)
+                             furniture: drawing.furniture, openingSymbols: drawing.symbols.flatMap(\.geometry)).frame(height: 260)
             }
             if let roomArea {
                 Text("Superficie \((roomArea).formatted(.number.precision(.fractionLength(2)))) m²")
@@ -44,6 +46,9 @@ struct SurveyDetail: View {
                     Text("Planimetria intera").tag(-1)
                     ForEach(rooms.indices, id: \.self) { index in Text(rooms[index].name).tag(index) }
                 }
+            }
+            if saveEdits != nil {
+                Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }
             }
             SurveyFurnitureControls(furniture: localFurniture, excluded: $excluded)
             if let calibration = record.calibration {
@@ -83,6 +88,12 @@ struct SurveyDetail: View {
         .navigationTitle(record.name)
         .sheet(item: $sheet) { presentation in
             switch presentation {
+            case .edit:
+                SurveyPlanEditor(initial: record) { updated in
+                    try saveEdits?(updated)
+                    record = updated
+                    sheet = nil
+                }
             case .video(let file): SurveyVideoView(file: file) { sheet = nil }
             case .share(let file): SurveyShareSheet(file: file) { sheet = nil }
             case .save(let file):
@@ -103,9 +114,10 @@ struct SurveyDetail: View {
     }
 
     private enum Presentation: Identifiable {
-        case video(URL), share(URL), save(URL), folder(URL?)
+        case edit, video(URL), share(URL), save(URL), folder(URL?)
         var id: String {
             switch self {
+            case .edit: return "edit"
             case .video(let file): return file.lastPathComponent
             case .share: return "share"
             case .save: return "save"

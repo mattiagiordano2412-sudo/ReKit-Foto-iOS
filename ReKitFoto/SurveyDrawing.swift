@@ -122,22 +122,24 @@ struct SurveyRecord: Codable, Identifiable {
     let id: String
     let projectId: String
     let name: String
-    let walls: [SurveyWall]
-    let openings: [SurveyWall]
-    let areaM2: Double?
+    var walls: [SurveyWall]
+    var openings: [SurveyWall]
+    var areaM2: Double?
     let method: String
     let calibration: Calibration?
-    let rooms: [SurveySpace]?
+    var rooms: [SurveySpace]?
     var furniture: [SurveyFurniture]?
     var excludedFurniture: Set<UUID>?
     var merged: SurveyGeometry?
     var videos: [SurveyClip]?
+    var specifiedOpenings: [SurveyOpening]?
 
     func drawing(room index: Int?, excluding: Set<UUID>) throws -> SurveyDrawing {
         let visible = (furniture ?? []).filter { !excluding.contains($0.id) }
         guard let index else {
             return SurveyDrawing(name: name, geometry: merged ?? SurveyGeometry(walls: walls, openings: openings),
-                                 labels: (rooms ?? []).compactMap(label), furniture: visible)
+                                 labels: (rooms ?? []).compactMap(label), furniture: visible,
+                                 symbols: (specifiedOpenings ?? []).compactMap { $0.symbol(in: walls) })
         }
         guard let rooms, rooms.indices.contains(index) else { throw SurveyError(message: "Locale non disponibile.") }
         let room = rooms[index]
@@ -154,7 +156,8 @@ struct SurveyRecord: Codable, Identifiable {
             localOpenings = openings.filter { opening in local.contains { $0.openingInterval(opening) != nil } }
         }
         return SurveyDrawing(name: room.name, geometry: SurveyGeometry(walls: local, openings: localOpenings),
-                             labels: [label(room)].compactMap { $0 }, furniture: visible.filter { $0.roomIndex == index })
+                             labels: [label(room)].compactMap { $0 }, furniture: visible.filter { $0.roomIndex == index },
+                             symbols: (specifiedOpenings ?? []).filter { (room.wallStart..<(room.wallStart + room.wallCount)).contains($0.wallIndex) }.compactMap { $0.symbol(in: walls) })
     }
 
     private func label(_ room: SurveySpace) -> SurveyLabel? {
@@ -174,6 +177,7 @@ struct SurveyDrawing {
     let geometry: SurveyGeometry
     let labels: [SurveyLabel]
     let furniture: [SurveyFurniture]
+    var symbols: [SurveyOpeningSymbol] = []
 
     func exportDXF() throws -> URL {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ReKit-Planimetrie", isDirectory: true)
@@ -194,7 +198,7 @@ struct SurveyDrawing {
         }
         pair(0, "SECTION"); pair(2, "HEADER")
         pair(9, "$ACADVER"); pair(1, "AC1015"); pair(9, "$INSUNITS"); pair(70, "4"); pair(0, "ENDSEC")
-        let layers = [("MURI", "7"), ("TESTI", "1"), ("APERTURE", "4"), ("ARREDI", "8")]
+        let layers = [("MURI", "7"), ("TESTI", "1"), ("APERTURE", "4"), ("ARREDI", "8"), ("PORTE", "5"), ("FINESTRE", "5"), ("PORTE_FINESTRE", "5"), ("PORTE_SCORREVOLI", "5")]
         pair(0, "SECTION"); pair(2, "TABLES"); pair(0, "TABLE"); pair(2, "LAYER")
         pair(100, "AcDbSymbolTable"); pair(70, String(layers.count))
         for (layer, color) in layers {
@@ -213,7 +217,8 @@ struct SurveyDrawing {
             }
         }
         lines(geometry.walls.flatMap { $0.cut(at: geometry.openings) }, layer: "MURI")
-        lines(geometry.openings, layer: "APERTURE")
+        lines(geometry.openings.filter { opening in !symbols.contains { $0.cut.openingInterval(opening) != nil && abs($0.cut.length - opening.length) < 0.001 } }, layer: "APERTURE")
+        for symbol in symbols { lines(symbol.geometry, layer: symbol.layer) }
         lines(furniture.flatMap(\.outline), layer: "ARREDI")
         for label in labels {
             let encoded = label.name.utf16.map { unit -> String in

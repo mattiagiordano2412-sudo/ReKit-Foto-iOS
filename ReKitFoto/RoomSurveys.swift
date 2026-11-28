@@ -35,7 +35,7 @@ struct RoomSurveysView: View {
             }
             ForEach(records) { record in
                 NavigationLink(record.name) {
-                    SurveyDetail(record: record, videoFolder: videoFolder(record.id))
+                    SurveyDetail(record: record, videoFolder: videoFolder(record.id), saveEdits: saveEditedRecord)
                 }
             }
         }
@@ -44,7 +44,7 @@ struct RoomSurveysView: View {
         .fullScreenCover(isPresented: $scanning, onDismiss: { discardDraft(); completedPlan = nil; reload() }) {
             if let completedPlan {
                 NavigationStack {
-                    SurveyDetail(record: completedPlan, videoFolder: videoFolder(completedPlan.id)).toolbar {
+                    SurveyDetail(record: completedPlan, videoFolder: videoFolder(completedPlan.id), saveEdits: saveEditedRecord).toolbar {
                         ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { scanning = false } }
                     }
                 }
@@ -91,6 +91,12 @@ struct RoomSurveysView: View {
             if createdVideoFolder { try? manager.removeItem(at: destination) }
             throw error
         }
+    }
+
+    private func saveEditedRecord(_ record: SurveyRecord) throws {
+        try JSONEncoder().encode(record).write(to: folder.appendingPathComponent(record.id + ".json"), options: .atomic)
+        if completedPlan?.id == record.id { completedPlan = record }
+        reload()
     }
 
     private func discardDraft() {
@@ -237,6 +243,7 @@ struct SurveyCanvas: View {
     var furniture: [SurveyFurniture] = []
     var reference: Int? = nil
     var wallPicked: ((Int) -> Void)?
+    var openingSymbols: [SurveyWall] = []
     var body: some View {
         GeometryReader { proxy in
             Canvas { context, size in
@@ -261,6 +268,12 @@ struct SurveyCanvas: View {
                     path.move(to: point(opening.x1, opening.z1))
                     path.addLine(to: point(opening.x2, opening.z2))
                     context.stroke(path, with: .color(.teal), lineWidth: 4)
+                }
+                for symbol in openingSymbols {
+                    var path = Path()
+                    path.move(to: point(symbol.x1, symbol.z1))
+                    path.addLine(to: point(symbol.x2, symbol.z2))
+                    context.stroke(path, with: .color(.blue), lineWidth: 1.5)
                 }
                 if let reference, walls.indices.contains(reference) {
                     let wall = walls[reference]
