@@ -122,8 +122,13 @@ struct SurveyPlanEditor: View {
                         if let selectedWall {
                             LabeledContent("Misura attuale", value: selectedWall.length.formatted(.number.precision(.fractionLength(3))) + " m")
                         }
-                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
+                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
+                            .accessibilityIdentifier("wallOptionsLength")
                         DistoControls(connection: disto) { measure = String($0) }
+                        Button("Applica quota") {
+                            applyLength()
+                            if error.isEmpty { directMeasure = false }
+                        }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
                         Button("Inserisci porta o finestra") {
                             directMeasure = false
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { startOpening() }
@@ -132,12 +137,6 @@ struct SurveyPlanEditor: View {
                     }.navigationTitle("Parete " + String(selected + 1))
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { directMeasure = false } }
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("Applica quota") {
-                                    applyLength()
-                                    if error.isEmpty { directMeasure = false }
-                                }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
-                            }
                         }
                 }
             }

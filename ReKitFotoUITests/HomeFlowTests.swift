@@ -61,10 +61,10 @@ final class HomeFlowTests: XCTestCase {
         XCTAssertTrue(app.navigationBars["Foto da esportare"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Esporta"].isEnabled)
         app.buttons["Esporta"].tap()
-        let zip = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH[c] %@", "ReKit-Foto-")).firstMatch
-        let airDrop = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] %@", "AirDrop")).firstMatch
-        let activity = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in zip.exists || airDrop.exists }, object: nil)
-        XCTAssertEqual(XCTWaiter.wait(for: [activity], timeout: 10), .completed)
+        let share = app.buttons["shareArchiveFile"]
+        XCTAssertTrue(share.waitForExistence(timeout: 10))
+        XCTAssertTrue(share.isEnabled)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@", ".zip")).firstMatch.exists)
         attachScreenshot(app, name: "Condivisione ZIP")
     }
 
@@ -105,11 +105,12 @@ final class HomeFlowTests: XCTestCase {
         XCTAssertTrue(options.waitForExistence(timeout: 6))
         options.tap()
         XCTAssertTrue(app.navigationBars["Parete 1"].waitForExistence(timeout: 6))
-        let length = app.textFields["surveyWallLength"]
-        reveal(length, in: app)
+        let length = app.textFields["wallOptionsLength"]
+        XCTAssertTrue(length.waitForExistence(timeout: 6))
         length.tap()
         length.typeText("5")
         let apply = app.buttons["wallOptionsApply"]
+        XCTAssertTrue(apply.waitForExistence(timeout: 6))
         XCTAssertTrue(apply.isEnabled)
         apply.tap()
         app.buttons["Salva"].tap()

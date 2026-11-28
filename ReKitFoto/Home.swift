@@ -70,6 +70,8 @@ struct Home: View {
         }
     }
 
+    @State private var pendingPresentation: (() -> Void)?
+
     private let paper = Color(red: 0.953, green: 0.945, blue: 0.925)
     private let tint = Color(red: 0.882, green: 0.949, blue: 0.973)
     private let photosFolderKey = "revitPhotoFolder"
@@ -143,7 +145,7 @@ struct Home: View {
             .fileImporter(isPresented: $importer, allowedContentTypes: fileChoice.types, allowsMultipleSelection: fileChoice.multiple) {
                 handleFiles($0)
             }
-            .sheet(item: $sheet, content: activeSheet)
+            .sheet(item: $sheet, onDismiss: presentPendingSheet, content: activeSheet)
             .alert("ReKit Foto", isPresented: Binding(get: { !message.isEmpty }, set: { if !$0 { message = "" } })) {
                 Button("OK") { message = "" }
             } message: { Text(message) }
@@ -289,7 +291,18 @@ struct Home: View {
         case .chooseExport(let save):
             PhotoSelectionScreen(photos: photos, archive: archive, exportMode: true, includesVoice: !voices.isEmpty,
                                  close: { sheet = nil }, send: { ids in export(ids, save: save) })
-        case .share(let url): SurveyShareSheet(file: url) { sheet = nil }
+        case .share(let url):
+            NavigationStack {
+                Form {
+                    LabeledContent("Archivio ZIP", value: url.lastPathComponent)
+                        .accessibilityIdentifier("archiveFileName")
+                    ShareLink(item: url) {
+                        Label("Condividi ZIP", systemImage: "square.and.arrow.up")
+                    }.accessibilityIdentifier("shareArchiveFile")
+                }
+                .navigationTitle("Condividi archivio")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { sheet = nil } } }
+            }
         case .save(let url):
             SurveyDocumentPicker(destination: .export(url), picked: { _ in sheet = nil }, cancelled: { sheet = nil })
         case .voices:
@@ -322,8 +335,15 @@ struct Home: View {
     }
 
     private func afterClosing(_ next: @escaping () -> Void) {
+        guard sheet != nil else { next(); return }
+        pendingPresentation = next
         sheet = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: next)
+    }
+
+    private func presentPendingSheet() {
+        let next = pendingPresentation
+        pendingPresentation = nil
+        next?()
     }
 
     #if DEBUG && targetEnvironment(simulator)
