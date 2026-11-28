@@ -56,6 +56,8 @@ import Foundation
         let rectangle = SurveySketch.rectangle(width: 4, depth: 3)
         let roomFromSketch = try SurveySketch.room(rectangle, name: "Bagno", project: project.id, planName: "P0")
         precondition(roomFromSketch.areaM2 == 12 && roomFromSketch.walls.count == 4)
+        let movingCorners = SurveySketch.rectangularOffsetCorners(wall: roomFromSketch.walls[0], within: roomFromSketch.walls)
+        precondition(movingCorners == [rectangle[1], rectangle[2]])
         let bowTie = [rectangle[0], rectangle[2], rectangle[1], rectangle[3]]
         precondition((try? SurveySketch.room(bowTie, name: "Errore", project: project.id, planName: "P0")) == nil)
         let left = SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0)

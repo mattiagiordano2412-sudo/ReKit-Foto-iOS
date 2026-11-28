@@ -98,7 +98,21 @@ final class HomeFlowTests: XCTestCase {
         let area = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 12")).firstMatch
         XCTAssertTrue(area.waitForExistence(timeout: 8))
         attachScreenshot(app, name: "Pianta senza fotocamera")
+        let edit = app.buttons["editPlan"]
+        reveal(edit, in: app)
+        edit.tap()
+        let length = app.textFields["surveyWallLength"]
+        reveal(length, in: app)
+        length.tap()
+        length.typeText("5")
+        let apply = app.buttons["surveyApplyWallLength"]
+        reveal(apply, in: app)
+        apply.tap()
+        app.buttons["Salva"].tap()
+        let resized = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 15")).firstMatch
+        XCTAssertTrue(resized.waitForExistence(timeout: 8))
         let model = app.buttons["survey3D"]
+        reveal(model, in: app)
         XCTAssertTrue(model.isEnabled)
         model.tap()
         XCTAssertTrue(app.navigationBars["Modello 3D"].waitForExistence(timeout: 5))
@@ -106,10 +120,11 @@ final class HomeFlowTests: XCTestCase {
         app.buttons["Chiudi"].tap()
         let add = app.buttons["addDrawingRoom"]
         XCTAssertTrue(add.waitForExistence(timeout: 5))
+        reveal(add, in: app)
         add.tap()
         XCTAssertTrue(app.buttons["saveSketch"].waitForExistence(timeout: 5))
         app.buttons["saveSketch"].tap()
-        let total = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 24")).firstMatch
+        let total = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Superficie 27")).firstMatch
         XCTAssertTrue(total.waitForExistence(timeout: 8))
         attachScreenshot(app, name: "Due locali sulla pianta")
     }

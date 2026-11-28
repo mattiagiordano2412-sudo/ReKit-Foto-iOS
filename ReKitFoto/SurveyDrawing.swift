@@ -440,3 +440,30 @@ extension SurveySketch {
         return adjusted
     }
 }
+extension SurveySketch {
+    static func rectangularOffsetCorners(wall: SurveyWall, within neighbours: [SurveyWall]) -> [SurveyPoint] {
+        let end = SurveyPoint(x: wall.x2, z: wall.z2)
+        guard neighbours.count == 4, wall.length > 0.1 else { return [end] }
+        let start = SurveyPoint(x: wall.x1, z: wall.z1)
+        let ux = (end.x - start.x) / wall.length, uz = (end.z - start.z) / wall.length
+        func otherEnd(_ candidate: SurveyWall, at point: SurveyPoint) -> SurveyPoint? {
+            let a = SurveyPoint(x: candidate.x1, z: candidate.z1), b = SurveyPoint(x: candidate.x2, z: candidate.z2)
+            if a.distance(to: point) < 0.025 && b.distance(to: point) >= 0.09 { return b }
+            if b.distance(to: point) < 0.025 && a.distance(to: point) >= 0.09 { return a }
+            return nil
+        }
+        func adjacent(companionTo point: SurveyPoint) -> SurveyPoint? {
+            neighbours.compactMap { otherEnd($0, at: point) }.first {
+                let dx = $0.x - point.x, dz = $0.z - point.z
+                return abs(dx * ux + dz * uz) <= hypot(dx, dz) * 0.02
+            }
+        }
+        guard let farAtEnd = adjacent(companionTo: end), let farAtStart = adjacent(companionTo: start),
+              abs((farAtEnd.x - end.x) - (farAtStart.x - start.x)) < 0.03,
+              abs((farAtEnd.z - end.z) - (farAtStart.z - start.z)) < 0.03,
+              neighbours.contains(where: {
+                  (otherEnd($0, at: farAtEnd)?.distance(to: farAtStart) ?? 100) < 0.025
+              }) else { return [end] }
+        return [end, farAtEnd]
+    }
+}

@@ -64,7 +64,7 @@ struct SurveyDetail: View {
                 }
             }
             if saveEdits != nil {
-                Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }
+                Button { sheet = .edit } label: { Label("Modifica rilievo", systemImage: "pencil.and.ruler") }.accessibilityIdentifier("editPlan")
                 Button("Disegna un altro locale") { sketchRoom = true }.accessibilityIdentifier("addDrawingRoom")
                 if let onScan { Button("Rileva un nuovo locale") { onScan(record) } }
                 if !availablePlans.isEmpty { Button("Aggiungi da un’altra bozza o rilievo") { choosePlan = true } }

@@ -67,9 +67,9 @@ struct SurveyPlanEditor: View {
                                 Text("Parete \(index + 1) · \(record.walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
                             }
                         }
-                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
+                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
                         DistoControls(connection: disto) { measure = String($0) }
-                        Button("Applica alla parete", action: applyLength).disabled(measure.isEmpty)
+                        Button("Applica alla parete", action: applyLength).accessibilityIdentifier("surveyApplyWallLength").disabled(measure.isEmpty)
                     }
                     Section("Angoli e spigoli") {
                         TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
@@ -113,7 +113,7 @@ struct SurveyPlanEditor: View {
                         if let selectedWall {
                             LabeledContent("Misura attuale", value: selectedWall.length.formatted(.number.precision(.fractionLength(3))) + " m")
                         }
-                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
+                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
                         DistoControls(connection: disto) { measure = String($0) }
                         Button("Applica quota") {
                             applyLength()
@@ -246,7 +246,7 @@ struct SurveyPlanEditor: View {
             error = "Inserisci una lunghezza tra 0,09 e 100 m."; return
         }
         if moveEndpoint(wall, deltaX: (wall.x2 - wall.x1) * (length / wall.length - 1),
-                        deltaZ: (wall.z2 - wall.z1) * (length / wall.length - 1)) { measure = "" }
+                        deltaZ: (wall.z2 - wall.z1) * (length / wall.length - 1), keepRectangle: true) { measure = "" }
     }
 
     private func applyAngle() {
@@ -268,15 +268,18 @@ struct SurveyPlanEditor: View {
     }
 
     @discardableResult
-    private func moveEndpoint(_ wall: SurveyWall, deltaX: Double, deltaZ: Double) -> Bool {
+    private func moveEndpoint(_ wall: SurveyWall, deltaX: Double, deltaZ: Double, keepRectangle: Bool = false) -> Bool {
         let range = record.rooms?.first { ($0.wallStart..<($0.wallStart + $0.wallCount)).contains(selected) }
             .map { $0.wallStart..<($0.wallStart + $0.wallCount) } ?? record.walls.indices
+        let movingCorners = keepRectangle
+            ? SurveySketch.rectangularOffsetCorners(wall: wall, within: Array(record.walls[range]))
+            : [SurveyPoint(x: wall.x2, z: wall.z2)]
         var updated = record.walls
         for i in range {
-            if hypot(updated[i].x1 - wall.x2, updated[i].z1 - wall.z2) < 0.08 {
+            if movingCorners.contains(where: { hypot(updated[i].x1 - $0.x, updated[i].z1 - $0.z) < 0.08 }) {
                 updated[i].x1 += deltaX; updated[i].z1 += deltaZ
             }
-            if hypot(updated[i].x2 - wall.x2, updated[i].z2 - wall.z2) < 0.08 {
+            if movingCorners.contains(where: { hypot(updated[i].x2 - $0.x, updated[i].z2 - $0.z) < 0.08 }) {
                 updated[i].x2 += deltaX; updated[i].z2 += deltaZ
             }
         }
