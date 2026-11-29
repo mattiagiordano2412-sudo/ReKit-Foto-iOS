@@ -1,0 +1,72 @@
+name: ReKit iPhone build 49
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [rekit-build49-libreria]
+    paths:
+      - .github/workflows/rekit-build49.yml
+      - rekit49-*.zip
+
+permissions:
+  contents: read
+
+jobs:
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Ripristina sorgenti e risorse
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/rekit49"
+          mkdir -p "$root"
+          for archive in rekit49-source.zip rekit49-library.zip rekit49-survey-armchair.zip rekit49-survey-assets-a.zip rekit49-survey-assets-b.zip; do
+            unzip -tq "$archive"
+            unzip -q "$archive" -d "$root"
+          done
+          printf 'REKIT_ROOT=%s\n' "$root" >> "$GITHUB_ENV"
+      - name: Verifica modello e rilievi
+        working-directory: ${{ env.REKIT_ROOT }}
+        run: |
+          set -euo pipefail
+          xcrun swiftc ReKitFoto/PhotoArchive.swift ReKitFoto/SurveyDrawing.swift Checks/ArchiveAndSurveyCheck.swift -o "$RUNNER_TEMP/rekit-check"
+          "$RUNNER_TEMP/rekit-check"
+      - name: Compila per iPhone
+        working-directory: ${{ env.REKIT_ROOT }}
+        run: |
+          set -euo pipefail
+          xcodebuild -project ReKitFoto.xcodeproj -target ReKitFoto -configuration Release -sdk iphoneos ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/ReKitProducts" build | awk '/error:|warning:|BUILD/ {print}'
+      - name: Verifica risorse e genera IPA
+        working-directory: ${{ env.REKIT_ROOT }}
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/ReKitProducts/ReKitFoto.app"
+          info="$app/Info.plist"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" = it.rekit.foto
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info")" = 49
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" = 2.10.7
+          xcrun lipo "$app/ReKitFoto" -verify_arch arm64
+          for file in ReKitFoto/SurveyAssets/Library/*; do
+            cmp "$file" "$app/SurveyAssets/Library/$(basename "$file")"
+          done
+          stage="$RUNNER_TEMP/package"
+          mkdir -p "$stage/Payload" "$GITHUB_WORKSPACE/artifacts"
+          ditto "$app" "$stage/Payload/ReKitFoto.app"
+          ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-2.10.7-build49.ipa"
+          (cd "$stage" && zip -qry "$ipa" Payload)
+          unzip -tq "$ipa"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ReKit-Foto-iPhone-2.10.7-build49
+          path: artifacts/*.ipa
+          if-no-files-found: error
+      - name: Verifica la libreria sul simulatore
+        working-directory: ${{ env.REKIT_ROOT }}
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; groups=json.load(sys.stdin)["devices"]; print(next(d["udid"] for k,values in sorted(groups.items(),reverse=True) if "iOS" in k for d in values if d["name"].startswith("iPhone")))')
+          xcodebuild test -project ReKitFoto.xcodeproj -scheme ReKitSimulator -destination "id=$device" -only-testing:ReKitFotoUITests/HomeFlowTests/testBundledSofasAppearInLibrary -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO | awk '/error:|warning:|Test Case|TEST/ {print}'
