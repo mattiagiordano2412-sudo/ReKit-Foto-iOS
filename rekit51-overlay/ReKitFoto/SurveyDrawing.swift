@@ -514,7 +514,7 @@ struct SurveyGeometry: Codable {
 struct SurveyDraft: Identifiable {
     let id = UUID()
     let walls: [SurveyWall]
-    let openings: [SurveyWall]
+    var openings: [SurveyWall]
     let area: Double?
     let method: String
     var rooms: [SurveySpace] = []
