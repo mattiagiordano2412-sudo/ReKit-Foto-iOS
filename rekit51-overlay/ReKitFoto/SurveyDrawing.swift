@@ -548,6 +548,90 @@ enum SurveyFloorFinish: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum SurveyLiveSoffits {
+    struct Sample {
+        let point: SIMD3<Float>
+        let area: Float
+    }
+
+    struct Edge {
+        let start: SIMD3<Float>
+        let end: SIMD3<Float>
+    }
+
+    struct Result {
+        let ceiling: Float?
+        let profiles: Int
+        let edges: [Edge]
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [])
+    }
+
+    private struct Cell: Hashable {
+        let x: Int
+        let z: Int
+    }
+
+    static func detect(_ samples: [Sample], minimumHeight: Float, ceiling: Float?) -> Result {
+        let horizontalStep: Float = 0.18
+        let verticalStep: Float = 0.08
+        let candidates = samples.filter {
+            let p = $0.point
+            return p.x.isFinite && p.y.isFinite && p.z.isFinite && abs(p.x) < 500 && abs(p.y) < 500 && abs(p.z) < 500
+                && p.y >= minimumHeight && p.y < minimumHeight + 5 && $0.area.isFinite && $0.area > 0
+        }
+        let levels = Dictionary(grouping: candidates) { Int(($0.point.y / verticalStep).rounded()) }
+        let supported = levels.keys.filter { level in
+            guard let band = levels[level] else { return false }
+            return band.count >= 5 && band.reduce(Float.zero) { $0 + $1.area } >= 0.24
+        }
+        let measured = supported.max().map { Float($0) * verticalStep }
+        guard let top = [ceiling, measured].compactMap({ $0 }).filter(\.isFinite).max() else { return .empty }
+        var edges: [Edge] = []
+        var profiles = 0
+        var remaining = candidates.filter { (0.11...1.15).contains(top - $0.point.y) }
+
+        // Seed each layer from its densest height band, joining samples across bin boundaries.
+        while let seed = Dictionary(grouping: remaining, by: { Int(($0.point.y / verticalStep).rounded()) })
+            .max(by: { $0.value.count < $1.value.count }) {
+            let level = Float(seed.key) * verticalStep
+            let band = remaining.filter { abs($0.point.y - level) <= 0.085 }
+            remaining.removeAll { abs($0.point.y - level) <= 0.085 }
+            let cells = Dictionary(grouping: band) {
+                Cell(x: Int(floor($0.point.x / horizontalStep)), z: Int(floor($0.point.z / horizontalStep)))
+            }
+            var unseen = Set(cells.keys)
+            let sides = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+            while let first = unseen.popFirst() {
+                var component = [first]
+                var cursor = 0
+                while cursor < component.count {
+                    let cell = component[cursor]
+                    cursor += 1
+                    for (dx, dz) in sides {
+                        let other = Cell(x: cell.x + dx, z: cell.z + dz)
+                        if unseen.remove(other) != nil { component.append(other) }
+                    }
+                }
+                let points = component.flatMap { cells[$0] ?? [] }
+                let area = points.reduce(Float.zero) { $0 + $1.area }
+                guard component.count >= 3, points.count >= 6, area >= 0.08 else { continue }
+                let y = points.reduce(Float.zero) { $0 + $1.point.y } / Float(points.count)
+                profiles += 1
+                for cell in component {
+                    let x = Float(cell.x) * horizontalStep, z = Float(cell.z) * horizontalStep
+                    let corners = [SIMD3(x + horizontalStep, y, z), SIMD3(x + horizontalStep, y, z + horizontalStep),
+                                   SIMD3(x, y, z + horizontalStep), SIMD3(x, y, z)]
+                    for (index, side) in sides.enumerated() {
+                        guard cells[Cell(x: cell.x + side.0, z: cell.z + side.1)] == nil else { continue }
+                        edges.append(.init(start: corners[index], end: corners[(index + 1) % 4]))
+                    }
+                }
+            }
+        }
+        return .init(ceiling: top, profiles: profiles, edges: edges)
+    }
+}
+
 struct SurveySoffit: Identifiable {
     let id: String
     let room: Int

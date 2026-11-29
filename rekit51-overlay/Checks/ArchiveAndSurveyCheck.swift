@@ -93,6 +93,18 @@ import Foundation
         lowered.soffitHeights = [volume.id: 2.1]
         let decoded = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(lowered))
         precondition(decoded.soffits().first?.bottom == 2.1)
+        let highMesh = (0..<12).map { index in
+            SurveyLiveSoffits.Sample(point: SIMD3(Float(index) * 0.05, 2.80, 1), area: 0.03)
+        }
+        let loweredMesh = (0..<9).map { index in
+            SurveyLiveSoffits.Sample(point: SIMD3(0.03 + Float(index) * 0.07, 2.47, 1.3), area: 0.02)
+        }
+        let floorMesh = loweredMesh.map { SurveyLiveSoffits.Sample(point: SIMD3($0.point.x, 0, $0.point.z),
+                                                                   area: $0.area) }
+        let live = SurveyLiveSoffits.detect(highMesh + loweredMesh + floorMesh, minimumHeight: 1.75, ceiling: nil)
+        precondition(live.profiles == 1 && live.edges.count == 10)
+        precondition(live.edges.allSatisfy { abs($0.start.y - 2.47) < 0.01 && abs($0.end.y - 2.47) < 0.01 })
+        precondition(SurveyLiveSoffits.detect(highMesh, minimumHeight: 1.75, ceiling: nil).edges.isEmpty)
         let glazingPoints: [SurveyPoint] = [.init(x: 0.4, z: 0.6), .init(x: 1.8, z: 0.6),
             .init(x: 1.8, z: 1.7), .init(x: 1.3, z: 2.1), .init(x: 0.4, z: 1.8)]
         let glazing = try SurveyOpeningProfile.make(glazingPoints, kind: .fixed, wall: 0, width: 4, ceiling: 2.7)
