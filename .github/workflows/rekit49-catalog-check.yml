@@ -1,0 +1,55 @@
+name: Verifica catalogo 3D ReKit 49
+
+on:
+  push:
+    branches: [rekit-build49-libreria]
+    paths: [.github/workflows/rekit49-catalog-check.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    runs-on: macos-26
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Apri i quattro modelli con il codice di ReKit
+        run: |
+          set -euo pipefail
+          unzip -q rekit49-source.zip -d "$RUNNER_TEMP/rekit-catalog"
+          unzip -q rekit49-library.zip -d "$RUNNER_TEMP/rekit-catalog"
+          cd "$RUNNER_TEMP/rekit-catalog"
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path('ReKitFoto/SurveyExportView.swift').read_text()
+          catalog = source[source.index('struct SurveyPersonalModel:'):source.index('struct SurveyPersonalLibraryView:')]
+          Path('main.swift').write_text('import Foundation\nimport SceneKit\n' + catalog + '''
+          let root = URL(fileURLWithPath: "ReKitFoto/SurveyAssets/Library", isDirectory: true)
+          let decoded = try JSONDecoder().decode([SurveyPersonalLibrary.BundledModel].self,
+              from: Data(contentsOf: root.appendingPathComponent("Catalog.json")))
+          precondition(decoded.count == 4)
+          precondition(Set(decoded.map { $0.model.id }).count == 4)
+          precondition(decoded.filter { $0.model.kind == .furniture(.sectional) }.count == 2)
+          let models = decoded.map { $0.model }
+          for (width, depth, height) in [(1.62, 0.867, 1.01), (2.60, 0.952, 0.837)] {
+              let size = SIMD3(Float(width), Float(height), Float(depth))
+              let match = SurveyPersonalLibrary.bestMatch(.furniture(.sofa), size: size, in: models)
+              precondition(models.contains { $0.id == match && abs($0.width - width) < 0.001 })
+          }
+          for entry in decoded {
+              let url = root.appendingPathComponent(entry.file)
+              guard let scene = SurveyPersonalLibrary.loadAsset(url) else { fatalError(entry.file) }
+              var geometries = 0
+              scene.node.enumerateChildNodes { node, _ in
+                  if node.geometry != nil { geometries += 1 }
+              }
+              precondition(geometries > 0, entry.file)
+              print("Verificato \\(entry.model.name) · \\(geometries) geometrie")
+          }
+          ''')
+          PY
+          xcrun swiftc ReKitFoto/PhotoArchive.swift ReKitFoto/SurveyDrawing.swift main.swift -o "$RUNNER_TEMP/rekit-catalog-check"
+          "$RUNNER_TEMP/rekit-catalog-check"
