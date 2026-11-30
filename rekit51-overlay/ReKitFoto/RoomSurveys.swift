@@ -583,7 +583,7 @@ struct SurveyCanvas: View {
                     let count = Double(polygon.count)
                     let center = point(polygon.reduce(0) { $0 + $1.x } / count,
                                        polygon.reduce(0) { $0 + $1.z } / count)
-                    SurveyDimension.label(context, text: title, at: center, color: .black)
+                    context.draw(Text(title).font(.caption.weight(.semibold)).foregroundColor(rekitBlue), at: center)
                 }
                 if showDimensions {
                     drawDiagonals(context, projection: projection)
@@ -649,12 +649,12 @@ struct SurveyCanvas: View {
                             Text(quote.kind == .angle
                                  ? quote.value.formatted(.number.precision(.fractionLength(0...1))) + "°"
                                  : Self.measure(quote.value))
-                                .font(.system(size: 13, weight: .semibold))
+                                .font(.caption.weight(.semibold))
                                 .padding(.horizontal, 5).padding(.vertical, 4)
                                 .background(.white, in: RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(.black)
+                        .foregroundStyle(rekitBlue)
                         .accessibilityHint("Tocca per modificare la quota")
                         .position(quote.kind == .angle ? end : CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2))
                     }
@@ -1069,10 +1069,10 @@ enum SurveyDimension {
     }
 
     static func label(_ context: GraphicsContext, text label: String, at center: CGPoint, color: Color) {
-        let text = context.resolve(Text(label).font(.system(size: 12, weight: .semibold)).foregroundColor(.black))
+        let text = context.resolve(Text(label).font(.system(size: 11, weight: .semibold)).foregroundColor(color))
         let bounds = text.measure(in: CGSize(width: 160, height: 36))
-        context.fill(Path(roundedRect: CGRect(x: center.x - bounds.width / 2 - 4, y: center.y - bounds.height / 2 - 2,
-                     width: bounds.width + 8, height: bounds.height + 4), cornerRadius: 2),
+        context.fill(Path(roundedRect: CGRect(x: center.x - bounds.width / 2 - 3, y: center.y - bounds.height / 2 - 1,
+                     width: bounds.width + 6, height: bounds.height + 2), cornerRadius: 2),
                      with: .color(.white))
         context.draw(text, at: center)
     }
