@@ -211,15 +211,15 @@ struct DistoControls: View {
 
     var body: some View {
         Button { connection.search() } label: { Label("Cerca DISTO Bluetooth", systemImage: "ruler") }
-            .buttonStyle(.borderless).disabled(connection.isConnecting)
+            .buttonStyle(.borderless).foregroundStyle(.primary).disabled(connection.isConnecting)
             .onReceive(connection.measurements) { meters in
                 if fillsAutomatically { use(meters) }
             }
-        if !connection.status.isEmpty { Text(connection.status).font(.footnote).foregroundStyle(.secondary) }
+        if !connection.status.isEmpty { Text(connection.status).font(.footnote).foregroundStyle(.primary) }
         ForEach(connection.devices, id: \.identifier) { device in
             Button { connection.connect(device) } label: {
                 Label("Collega " + (device.name ?? "Leica DISTO"), systemImage: "link")
-            }.buttonStyle(.borderless).disabled(connection.isConnecting || connection.isReady)
+            }.buttonStyle(.borderless).foregroundStyle(.primary).disabled(connection.isConnecting || connection.isReady)
         }
         if !fillsAutomatically, let meters = connection.latest {
             Button("Usa misura DISTO \(meters.formatted(.number.precision(.fractionLength(3)))) m") { use(meters) }
@@ -302,7 +302,7 @@ struct DistoDistanceField: View {
                 .keyboardType(signed ? .numbersAndPunctuation : .decimalPad)
                 .focused($editing)
                 .accessibilityIdentifier(identifier)
-            Button("Misura DISTO", action: startMeasurement).buttonStyle(.borderless)
+            Button("Misura DISTO", action: startMeasurement).buttonStyle(.borderless).foregroundStyle(.primary)
                 .accessibilityLabel("Misura DISTO, " + title)
         }
         .toolbar {
