@@ -141,6 +141,15 @@ import Foundation
         let persistedVolume = roundTrippedSoffits.soffits().first!
         precondition(abs(persistedVolume.bottom - 2.37) < 0.01 && abs(persistedVolume.top - 2.70) < 0.01)
         precondition(abs(persistedVolume.center.x - live.volumes[0].center.x - 0.5) < 0.001)
+        let distoWindow = SurveyOpening(wallIndex: 0, kind: .window, offset: 1.25, width: 1, height: 1, sill: 0.8)
+        let correctedWindow = try distoWindow.resized(width: 1.15, height: 1.23, horizontal: 0.55, vertical: 0.3,
+            fromRight: true, fromCeiling: true, wallLength: 4, wallHeight: 2.7)
+        precondition(abs(correctedWindow.offset - 2.3) < 0.0001 && abs(correctedWindow.level - 1.17) < 0.0001)
+        let legacyWall = try distoWindow.resized(width: 1, height: 2.8, horizontal: 0, vertical: 0,
+            fromRight: false, fromCeiling: false, wallLength: 4, wallHeight: nil)
+        precondition(legacyWall.height == 2.8)
+        precondition((try? distoWindow.resized(width: 4, height: 1, horizontal: 0.01, vertical: 0,
+            fromRight: false, fromCeiling: false, wallLength: 4, wallHeight: 2.7)) == nil)
         let glazingPoints: [SurveyPoint] = [.init(x: 0.4, z: 0.6), .init(x: 1.8, z: 0.6),
             .init(x: 1.8, z: 1.7), .init(x: 1.3, z: 2.1), .init(x: 0.4, z: 1.8)]
         let glazing = try SurveyOpeningProfile.make(glazingPoints, kind: .fixed, wall: 0, width: 4, ceiling: 2.7)

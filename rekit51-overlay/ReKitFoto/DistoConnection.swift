@@ -9,6 +9,7 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
     @Published private(set) var status = ""
     @Published private(set) var devices: [CBPeripheral] = []
     @Published private(set) var latest: Double?
+    @Published private(set) var isReady = false
     let measurements = PassthroughSubject<Double, Never>()
     private var central: CBCentralManager?
     private var connected: CBPeripheral?
@@ -34,6 +35,7 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
         connected = device
         devices = []
         latest = nil
+        isReady = false
         status = "Connessione al DISTO…"
         scheduleTimeout { [weak self] in
             guard let self, self.connected?.identifier == device.identifier else { return }
@@ -52,6 +54,7 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
         connected = nil
         devices = []
         latest = nil
+        isReady = false
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -125,6 +128,7 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
         timeout?.cancel()
         connected = nil
         latest = nil
+        isReady = false
         status = "DISTO scollegato."
     }
 
@@ -154,7 +158,8 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard connected?.identifier == peripheral.identifier, characteristic.uuid == Self.distance else { return }
         timeout?.cancel()
-        guard characteristic.isNotifying && error == nil else {
+        isReady = characteristic.isNotifying && error == nil
+        guard isReady else {
             status = "DISTO collegato, ma la ricezione delle misure non è attiva. Controlla la modalità App e riprova."
             return
         }
@@ -200,5 +205,75 @@ struct DistoControls: View {
         if !fillsAutomatically, let meters = connection.latest {
             Button("Usa misura DISTO \(meters.formatted(.number.precision(.fractionLength(3)))) m") { use(meters) }
         }
+    }
+}
+
+
+struct DistoMeasureSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var connection: DistoConnection
+    let title: String
+    let use: (Double) -> Void
+    @State private var received = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if connection.isReady {
+                        Text("Esegui una misura sul DISTO. ReKit inserirà il prossimo valore nella quota selezionata.")
+                    }
+                    DistoControls(connection: connection, fillsAutomatically: true) { value in
+                        guard !received else { return }
+                        received = true
+                        use(value)
+                        dismiss()
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
+        }
+        .presentationDetents([.medium, .large])
+    }
+}
+
+struct DistoDistanceField: View {
+    let title: String
+    @Binding var text: String
+    @ObservedObject var connection: DistoConnection
+    var signed = false
+    var identifier = ""
+    @State private var measuring = false
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        HStack {
+            TextField(title, text: $text)
+                .keyboardType(signed ? .numbersAndPunctuation : .decimalPad)
+                .focused($editing)
+                .accessibilityIdentifier(identifier)
+            Button("Misura DISTO", action: startMeasurement).buttonStyle(.borderless)
+                .accessibilityLabel("Misura DISTO, " + title)
+        }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if editing {
+                    Spacer()
+                    Button("Misura DISTO", action: startMeasurement)
+                }
+            }
+        }
+        .sheet(isPresented: $measuring) {
+            DistoMeasureSheet(connection: connection, title: title) {
+                text = $0.formatted(.number.grouping(.never).precision(.fractionLength(0...4)))
+            }
+        }
+    }
+
+    private func startMeasurement() {
+        editing = false
+        measuring = true
     }
 }

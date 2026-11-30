@@ -70,11 +70,14 @@ struct SurveyPlanEditor: View {
 
     @State private var height = ""
     @State private var wallThickness = ""
-    @StateObject private var disto = DistoConnection()
+    @StateObject private var disto: DistoConnection
+    private let ownsDisto: Bool
     let save: (SurveyRecord) throws -> Void
 
-    init(initial: SurveyRecord, save: @escaping (SurveyRecord) throws -> Void) {
+    init(initial: SurveyRecord, sharedDisto: DistoConnection? = nil, save: @escaping (SurveyRecord) throws -> Void) {
         _record = State(initialValue: initial)
+        _disto = StateObject(wrappedValue: sharedDisto ?? DistoConnection())
+        ownsDisto = sharedDisto == nil
         self.save = save
     }
 
@@ -244,9 +247,8 @@ struct SurveyPlanEditor: View {
             .sheet(isPresented: Binding(get: { diagonal != nil }, set: { if !$0 { diagonal = nil } })) {
                 NavigationStack {
                     Form {
-                        TextField("Nuova misura (m)", text: $diagonalValue).keyboardType(.decimalPad)
+                        DistoDistanceField(title: "Nuova misura (m)", text: $diagonalValue, connection: disto)
                         Text("Viene spostato il vertice finale della diagonale.").font(.footnote)
-                        DistoControls(connection: disto) { diagonalValue = String($0) }
                     }.navigationTitle("Quota diagonale")
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) { Button("Annulla") { diagonal = nil } }
@@ -259,8 +261,11 @@ struct SurveyPlanEditor: View {
                     Form {
                         LabeledContent("Parete da modificare", value: String(quote.wall + 1))
                         LabeledContent("Parete di riferimento", value: String(quote.reference + 1))
-                        TextField(quote.kind == .angle ? "Angolo (°)" : "Distanza (m)", text: $wallQuoteValue)
-                            .keyboardType(.decimalPad)
+                        if quote.kind == .angle {
+                            TextField("Angolo (°)", text: $wallQuoteValue).keyboardType(.decimalPad)
+                        } else {
+                            DistoDistanceField(title: "Distanza (m)", text: $wallQuoteValue, connection: disto)
+                        }
                         if !wallQuoteError.isEmpty { Text(wallQuoteError).foregroundStyle(.red) }
                     }
                     .navigationTitle(quote.kind == .angle ? "Quota angolare" : "Quota temporanea")
@@ -323,7 +328,7 @@ struct SurveyPlanEditor: View {
                     .toolbar { Button("Chiudi") { editRoom = false } }
                 }
             }
-            .onDisappear { disto.stop() }
+            .onDisappear { if ownsDisto { disto.stop() } }
             .sheet(isPresented: $directMeasure, onDismiss: {
                 opening = pendingOpening
                 pendingOpening = nil
@@ -336,11 +341,10 @@ struct SurveyPlanEditor: View {
                             Button { showWallRescan = true } label: {
                                 Label("Riscansiona parete", systemImage: "viewfinder")
                             }.accessibilityIdentifier("rescanSelectedWall")
-                        TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad)
-                            .accessibilityIdentifier("wallOptionsLength")
-                        TextField("Spessore parete (m)", text: $individualThickness).keyboardType(.decimalPad)
+                        DistoDistanceField(title: "Nuova lunghezza in metri", text: $measure, connection: disto,
+                                           identifier: "wallOptionsLength")
+                        DistoDistanceField(title: "Spessore parete (m)", text: $individualThickness, connection: disto)
                         Button("Applica spessore", action: applyWallThickness).disabled(individualThickness.isEmpty)
-                        DistoControls(connection: disto) { measure = String($0) }
                         Button("Applica quota") {
                             applyLength()
                             if error.isEmpty { directMeasure = false }
@@ -369,7 +373,7 @@ struct SurveyPlanEditor: View {
                 }
             }
             .sheet(item: $objectEditor) { entry in
-                SurveyObjectEditor(item: entry, rooms: record.rooms ?? []) { value in
+                SurveyObjectEditor(item: entry, rooms: record.rooms ?? [], sharedDisto: disto) { value in
                     update(clearMerged: false) { plan in
                         var objects = plan.furniture ?? []
                         if let index = objects.firstIndex(where: { $0.id == value.id }) {
@@ -725,20 +729,20 @@ struct SurveyPlanEditor: View {
                             Text("Parete \(index + 1) · \(record.walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
                         }
                     }
-                    TextField("Nuova lunghezza in metri", text: $measure).keyboardType(.decimalPad).accessibilityIdentifier("surveyWallLength")
-                    DistoControls(connection: disto) { measure = String($0) }
+                    DistoDistanceField(title: "Nuova lunghezza in metri", text: $measure, connection: disto,
+                                       identifier: "surveyWallLength")
                     Button("Applica alla parete", action: applyLength).accessibilityIdentifier("surveyApplyWallLength").disabled(measure.isEmpty)
                 }
                 Section("Spostamento parete") {
-                    TextField("Spostamento perpendicolare (m)", text: $wallOffset).keyboardType(.numbersAndPunctuation)
+                    DistoDistanceField(title: "Spostamento perpendicolare (m)", text: $wallOffset, connection: disto, signed: true)
                         .accessibilityIdentifier("surveyWallOffset")
                     Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
                 }
                 Section("Angoli e spigoli") {
                     TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
                     Button("Applica angolo", action: applyAngle).disabled(endRotation.isEmpty)
-                    TextField("Sposta lo spigolo finale su X (m)", text: $cornerX).keyboardType(.numbersAndPunctuation)
-                    TextField("Sposta lo spigolo finale su Y (m)", text: $cornerZ).keyboardType(.numbersAndPunctuation)
+                    DistoDistanceField(title: "Sposta lo spigolo finale su X (m)", text: $cornerX, connection: disto, signed: true)
+                    DistoDistanceField(title: "Sposta lo spigolo finale su Y (m)", text: $cornerZ, connection: disto, signed: true)
                     Button("Sposta spigolo", action: moveCorner).disabled(cornerX.isEmpty && cornerZ.isEmpty)
                 }
                 Section("Porte e finestre") {
@@ -892,8 +896,8 @@ struct SurveyPlanEditor: View {
                 if rooms.indices.contains(roomIndex) {
                     rai(rooms[roomIndex])
                     Label("Altezza e spessore per l’anteprima 3D", systemImage: "cube")
-                    TextField("Altezza (m)", text: $height).keyboardType(.decimalPad)
-                    TextField("Spessore muri (m)", text: $wallThickness).keyboardType(.decimalPad)
+                    DistoDistanceField(title: "Altezza (m)", text: $height, connection: disto)
+                    DistoDistanceField(title: "Spessore muri (m)", text: $wallThickness, connection: disto)
                     Button("Applica al locale", action: updateRoomDimensions)
                         .disabled(height.isEmpty && wallThickness.isEmpty)
                     Picker("Rapporto minimo RAI", selection: Binding(
@@ -907,15 +911,15 @@ struct SurveyPlanEditor: View {
                     }.pickerStyle(.segmented)
                 }
                 DisclosureGroup("Sposta, ruota o unisci locali", isExpanded: $showMove) {
-                    TextField("Sposta X (m)", text: $offsetX).keyboardType(.numbersAndPunctuation)
-                    TextField("Sposta Y (m)", text: $offsetZ).keyboardType(.numbersAndPunctuation)
+                    DistoDistanceField(title: "Sposta X (m)", text: $offsetX, connection: disto, signed: true)
+                    DistoDistanceField(title: "Sposta Y (m)", text: $offsetZ, connection: disto, signed: true)
                     TextField("Rotazione (°)", text: $rotation).keyboardType(.numbersAndPunctuation)
                     Button("Applica spostamento e rotazione", action: moveRoom)
                     if rooms.count > 1 {
                         Picker("Parete di destinazione", selection: $anchor) {
                             ForEach(record.walls.indices, id: \.self) { Text("Parete \($0 + 1)").tag($0) }
                         }
-                        TextField("Spessore tra i locali (m)", text: $thickness).keyboardType(.decimalPad)
+                        DistoDistanceField(title: "Spessore tra i locali (m)", text: $thickness, connection: disto)
                         Button("Unisci alla parete di destinazione", action: joinRooms)
                     }
                 }
@@ -1343,11 +1347,15 @@ struct SurveyObjectEditor: View {
     @State private var height: String
     @State private var angle: String
     @State private var problem = ""
+    @StateObject private var disto: DistoConnection
+    private let ownsDisto: Bool
     let item: SurveyFurniture
     let rooms: [SurveySpace]
     let save: (SurveyFurniture) -> Void
 
-    init(item: SurveyFurniture, rooms: [SurveySpace], save: @escaping (SurveyFurniture) -> Void) {
+    init(item: SurveyFurniture, rooms: [SurveySpace], sharedDisto: DistoConnection? = nil, save: @escaping (SurveyFurniture) -> Void) {
+        _disto = StateObject(wrappedValue: sharedDisto ?? DistoConnection())
+        ownsDisto = sharedDisto == nil
         self.item = item; self.rooms = rooms; self.save = save
         _name = State(initialValue: item.name)
         _group = State(initialValue: item.category)
@@ -1422,15 +1430,16 @@ struct SurveyObjectEditor: View {
                         ForEach(rooms.indices, id: \.self) { Text(rooms[$0].name).tag($0) }
                     }
                 }
-                TextField("Posizione X (m)", text: $x).keyboardType(.numbersAndPunctuation)
-                TextField("Posizione Y (m)", text: $z).keyboardType(.numbersAndPunctuation)
-                TextField("Lunghezza (m)", text: $width).keyboardType(.decimalPad)
-                TextField("Larghezza (m)", text: $depth).keyboardType(.decimalPad)
-                TextField("Altezza (m)", text: $height).keyboardType(.decimalPad)
+                DistoDistanceField(title: "Posizione X (m)", text: $x, connection: disto, signed: true)
+                DistoDistanceField(title: "Posizione Y (m)", text: $z, connection: disto, signed: true)
+                DistoDistanceField(title: "Lunghezza (m)", text: $width, connection: disto)
+                DistoDistanceField(title: "Larghezza (m)", text: $depth, connection: disto)
+                DistoDistanceField(title: "Altezza (m)", text: $height, connection: disto)
                 TextField("Rotazione (°)", text: $angle).keyboardType(.numbersAndPunctuation)
                 Toggle("Specchia oggetto", isOn: $mirrored)
                 if !problem.isEmpty { Text(problem).foregroundStyle(.red) }
             }
+            .onDisappear { if ownsDisto { disto.stop() } }
             .navigationTitle("Oggetto in pianta")
             .onAppear { importedModels = SurveyImportedModel.list() }
             .fileImporter(isPresented: $showingModelImporter,
@@ -1501,7 +1510,8 @@ struct OpeningEditor: View {
     @State private var horizontalReference: Dimension = .left
     @State private var verticalReference: Dimension = .floor
     @State private var error = ""
-    @State private var distoField: Dimension = .left
+    @State private var measuring: Dimension?
+    @FocusState private var focused: Dimension?
     @StateObject private var disto: DistoConnection
     private let ownsDisto: Bool
 
@@ -1539,7 +1549,6 @@ struct OpeningEditor: View {
     private var ceiling: Double { record.wallHeight(entry.wallIndex) ?? 2.7 }
 
     private func chooseReference(_ target: Dimension) {
-        distoField = target
         if target == .right, horizontalReference != .right {
             right = Self.field(max(0, wallLength - (SurveyRecord.meters(offset) ?? 0) - (SurveyRecord.meters(width) ?? entry.width)))
         }
@@ -1556,10 +1565,10 @@ struct OpeningEditor: View {
         if target == .floor || target == .ceiling { verticalReference = target }
     }
 
-    private func applyDisto(_ metres: Double) {
-        chooseReference(distoField)
+    private func applyDisto(_ metres: Double, to dimension: Dimension) {
+        chooseReference(dimension)
         let value = Self.field(metres)
-        switch distoField {
+        switch dimension {
         case .left: offset = value
         case .right: right = value
         case .width: width = value
@@ -1600,7 +1609,6 @@ struct OpeningEditor: View {
                     }
                     if !kind.hasSill {
                         verticalReference = .floor
-                        if distoField == .floor || distoField == .ceiling { distoField = .left }
                     }
                 }
                 if entry.kind != .void {
@@ -1612,45 +1620,54 @@ struct OpeningEditor: View {
                     Text("Sinistra").tag(Dimension.left)
                     Text("Destra").tag(Dimension.right)
                 }
-                if horizontalReference == .left { dimension("Distanza da sinistra (m)", value: $offset) }
-                else { dimension("Distanza da destra (m)", value: $right) }
-                dimension("Larghezza (m)", value: $width)
-                dimension("Altezza (m)", value: $height)
+                if horizontalReference == .left { dimension(.left, value: $offset) }
+                else { dimension(.right, value: $right) }
+                dimension(.width, value: $width)
+                dimension(.height, value: $height)
                 if entry.kind.hasSill {
                     Picker("Riferimento verticale", selection: Binding(get: { verticalReference }, set: chooseReference)) {
                         Text("Pavimento").tag(Dimension.floor)
                         Text("Soffitto").tag(Dimension.ceiling)
                     }
-                    if verticalReference == .floor { dimension("Distanza dal pavimento (m)", value: $sill) }
-                    else { dimension("Distanza dal soffitto (m)", value: $above) }
+                    if verticalReference == .floor { dimension(.floor, value: $sill) }
+                    else { dimension(.ceiling, value: $above) }
                 }
                 if entry.profile == nil && entry.kind != .fixed && entry.kind != .void {
                     Stepper("Ante \(entry.leaves)", value: $entry.leaves, in: 1...5)
-                }
-                Section("Misura Bluetooth") {
-                    Picker("Quota da compilare", selection: $distoField) {
-                        ForEach(Dimension.allCases.filter { entry.kind.hasSill || ($0 != .floor && $0 != .ceiling) }) {
-                            Text($0.rawValue).tag($0)
-                        }
-                    }
-                    DistoControls(connection: disto, fillsAutomatically: true, use: applyDisto)
                 }
                 if entry.kind == .door || entry.kind == .french {
                     if entry.leaves == 1 { Toggle("Inverti cerniera", isOn: $entry.reverseHinge) }
                     Toggle("Inverti verso di apertura", isOn: $entry.reverseSwing)
                 }
-                if !error.isEmpty { Text(error).foregroundStyle(.red) }
+                Button("Salva serramento", action: confirm)
             }
             .navigationTitle("Serramento")
+            .alert("Impossibile salvare il serramento", isPresented: Binding(
+                get: { !error.isEmpty }, set: { if !$0 { error = "" } })) {
+                    Button("OK") { error = "" }
+                } message: { Text(error) }
+            .sheet(item: $measuring) { target in
+                DistoMeasureSheet(connection: disto, title: target.rawValue) { applyDisto($0, to: target) }
+            }
             .onDisappear { if ownsDisto { disto.stop() } }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
-                ToolbarItem(placement: .confirmationAction) { Button("Salva", action: confirm) }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Salva", action: confirm).accessibilityIdentifier("saveOpening")
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    if let focused {
+                        Button("Misura DISTO") { measure(focused) }
+                        Spacer()
+                        Button("Salva", action: confirm)
+                    }
+                }
             }
         }
     }
 
     private func confirm() {
+        focused = nil
         guard let w = SurveyRecord.meters(width), let h = SurveyRecord.meters(height),
               let horizontal = SurveyRecord.meters(horizontalReference == .left ? offset : right),
               let vertical = entry.kind.hasSill ? SurveyRecord.meters(verticalReference == .floor ? sill : above) : 0,
@@ -1658,24 +1675,30 @@ struct OpeningEditor: View {
             error = "Inserisci misure valide in metri."
             return
         }
-        let position = horizontalReference == .left ? horizontal : wallLength - w - horizontal
-        let level = !entry.kind.hasSill || verticalReference == .floor ? vertical : ceiling - h - vertical
-        guard position >= -0.0001, w >= 0.09, position + w <= wallLength + 0.0001,
-              (0.09...15).contains(h), level >= -0.0001, level + h <= ceiling + 0.001 else {
-            error = "Il serramento deve rientrare nel prospetto."
-            return
-        }
-        var value = entry
-        value.offset = max(0, position)
-        value.width = w
-        value.height = h
-        value.sill = max(0, level)
-        do { try save(value); dismiss() } catch { self.error = error.localizedDescription }
+        do {
+            let value = try entry.resized(width: w, height: h, horizontal: horizontal, vertical: vertical,
+                fromRight: horizontalReference == .right, fromCeiling: verticalReference == .ceiling,
+                wallLength: wallLength, wallHeight: record.wallHeight(entry.wallIndex))
+            try save(value)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
     }
 
-    private func dimension(_ label: String, value: Binding<String>) -> some View {
-        LabeledContent(label) {
-            TextField("Metri", text: value).keyboardType(.decimalPad).multilineTextAlignment(.trailing)
+    private func measure(_ target: Dimension) {
+        focused = nil
+        measuring = target
+    }
+
+    private func dimension(_ target: Dimension, value: Binding<String>) -> some View {
+        HStack {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(target.rawValue + " (m)").font(.subheadline)
+                TextField("Metri", text: value)
+                    .keyboardType(.decimalPad).focused($focused, equals: target)
+                    .accessibilityLabel(target.rawValue + " in metri")
+            }
+            Button("Misura DISTO") { measure(target) }
+                .buttonStyle(.borderless).accessibilityLabel("Misura DISTO, " + target.rawValue)
         }
     }
 }
@@ -1698,7 +1721,8 @@ struct SurveySketchView: View {
     @State private var calibrationPoints: [CGPoint] = []
     @State private var reference = ""
     @State private var metersPerImageWidth: Double?
-    @StateObject private var disto = DistoConnection()
+    @StateObject private var disto: DistoConnection
+    private let ownsDisto: Bool
     let project: String
     let showPlanName: Bool
     let saved: (SurveyRecord) throws -> Void
@@ -1706,7 +1730,9 @@ struct SurveySketchView: View {
     private enum Dimension { case width, depth, reference }
 
     init(project: String, planName: String = "Piano terra", roomName: String,
-         showPlanName: Bool, saved: @escaping (SurveyRecord) throws -> Void) {
+         showPlanName: Bool, sharedDisto: DistoConnection? = nil, saved: @escaping (SurveyRecord) throws -> Void) {
+        _disto = StateObject(wrappedValue: sharedDisto ?? DistoConnection())
+        ownsDisto = sharedDisto == nil
         self.project = project
         self.showPlanName = showPlanName
         self.saved = saved
@@ -1730,8 +1756,8 @@ struct SurveySketchView: View {
                     Text("Forma libera").tag(false)
                 }.pickerStyle(.segmented)
                 if rectangle {
-                    TextField("Larghezza (m)", text: $width).keyboardType(.decimalPad).accessibilityIdentifier("sketchWidth")
-                    TextField("Profondità (m)", text: $depth).keyboardType(.decimalPad).accessibilityIdentifier("sketchDepth")
+                    DistoDistanceField(title: "Larghezza (m)", text: $width, connection: disto, identifier: "sketchWidth")
+                    DistoDistanceField(title: "Profondità (m)", text: $depth, connection: disto, identifier: "sketchDepth")
                     distanceMenu
                 } else {
                     if background == nil { Toggle("Aggancia a orizzontale e verticale", isOn: $orthogonal) }
@@ -1741,7 +1767,7 @@ struct SurveySketchView: View {
                     Button("Importa PDF o immagine da File") { chooseBackground = true }.disabled(!points.isEmpty)
                     if background != nil && metersPerImageWidth == nil {
                         Text("Tocca i due estremi di una misura nota sulla planimetria.")
-                        TextField("Distanza reale in metri", text: $reference).keyboardType(.decimalPad)
+                        DistoDistanceField(title: "Distanza reale in metri", text: $reference, connection: disto)
                         Button("Imposta scala", action: calibrate).disabled(calibrationPoints.count != 2)
                         Button("Leggi distanza con DISTO") { measuring = .reference }
                     }
@@ -1764,6 +1790,7 @@ struct SurveySketchView: View {
                 if !error.isEmpty { Text(error).foregroundStyle(.red) }
             }
             .navigationTitle("Disegna locale")
+            .onDisappear { if ownsDisto { disto.stop() } }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Annulla") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
@@ -1811,7 +1838,7 @@ struct SurveySketchView: View {
                         }
                     }.navigationTitle("Misura con DISTO")
                         .toolbar { Button("Chiudi") { measuring = nil } }
-                }.onDisappear { disto.stop() }
+                }
             }
         }
     }

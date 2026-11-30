@@ -12,6 +12,7 @@ struct RoomSurveysView: View {
     let projectId: String
     let roomName: String
     @State private var records: [SurveyRecord] = []
+    @StateObject private var disto = DistoConnection()
     private enum CaptureMode: String, Identifiable {
         case guided, lidar
         #if DEBUG && targetEnvironment(simulator)
@@ -85,7 +86,7 @@ struct RoomSurveysView: View {
         .navigationTitle("Disegna rilievo")
         .onAppear(perform: reload)
         .sheet(isPresented: $sketch) {
-            SurveySketchView(project: projectId, roomName: roomName, showPlanName: true) { record in
+            SurveySketchView(project: projectId, roomName: roomName, showPlanName: true, sharedDisto: disto) { record in
                 try saveEditedRecord(record)
                 newlySaved = record
             }
@@ -175,7 +176,7 @@ struct RoomSurveysView: View {
                      otherPlans: records.filter { $0.id != record.id }, onScan: canScan ? { target in
                          appendTarget = target
                          capture = SurveyCameraController.canScanAutomatically ? .lidar : .guided
-                     } : nil)
+                     } : nil, sharedDisto: disto)
     }
 
     private func videoFolder(_ recordId: String) -> URL {

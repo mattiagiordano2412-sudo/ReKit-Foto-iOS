@@ -355,6 +355,7 @@ struct SurveyFurnitureLibrary: View {
 
 struct SurveyDetail: View {
     @State private var record: SurveyRecord
+    @StateObject private var disto: DistoConnection
     let videoFolder: URL
     let saveEdits: ((SurveyRecord) throws -> Void)?
     let otherPlans: [SurveyRecord]
@@ -394,7 +395,9 @@ struct SurveyDetail: View {
     @State private var delivering = false
 
     init(record: SurveyRecord, videoFolder: URL, saveEdits: ((SurveyRecord) throws -> Void)? = nil,
-         otherPlans: [SurveyRecord] = [], onScan: ((SurveyRecord) -> Void)? = nil) {
+         otherPlans: [SurveyRecord] = [], onScan: ((SurveyRecord) -> Void)? = nil,
+         sharedDisto: DistoConnection? = nil) {
+        _disto = StateObject(wrappedValue: sharedDisto ?? DistoConnection())
         _record = State(initialValue: record)
         self.saveEdits = saveEdits
         self.otherPlans = otherPlans
@@ -561,14 +564,14 @@ struct SurveyDetail: View {
         .sheet(isPresented: $sketchRoom) {
             SurveySketchView(project: record.projectId, planName: record.name,
                              roomName: "Locale " + String((record.rooms?.count ?? 0) + 1),
-                             showPlanName: false) { addition in
+                             showPlanName: false, sharedDisto: disto) { addition in
                 let updated = record.appending(addition, includeVideos: false)
                 try saveEdits?(updated)
                 record = updated
             }
         }
         .fullScreenCover(isPresented: $edit) {
-            SurveyPlanEditor(initial: record) { updated in
+            SurveyPlanEditor(initial: record, sharedDisto: disto) { updated in
                 try saveEdits?(updated)
                 record = updated
                 edit = false
@@ -576,11 +579,11 @@ struct SurveyDetail: View {
         }
         .sheet(isPresented: $verticalSections) {
             SurveyVerticalSectionView(record: record, initialWall: exportRooms.first?.wallStart ?? 0,
-                                      saveGeometry: saveEdits == nil ? nil : replaceGeometry)
+                                      saveGeometry: saveEdits == nil ? nil : replaceGeometry, sharedDisto: disto)
         }
         .sheet(isPresented: $elevations) {
             SurveyElevationView(record: record, initialWall: exportRooms.first?.wallStart ?? 0, showPhotos: true,
-                                savePhoto: saveEdits == nil ? nil : changeWallPhoto, saveGeometry: saveEdits == nil ? nil : replaceGeometry)
+                                savePhoto: saveEdits == nil ? nil : changeWallPhoto, saveGeometry: saveEdits == nil ? nil : replaceGeometry, sharedDisto: disto)
         }
         .fullScreenCover(isPresented: $showDollhouse) {
             SurveyModelView(record: record, room: roomIndex, excluding: excluded,
@@ -637,7 +640,7 @@ struct SurveyDetail: View {
                 .sheet(item: $floorSelection) { selection in floorPicker(selection.id) }
                 .sheet(isPresented: $sectionSettings) { sectionForm }
                 .sheet(item: $edit3DFurniture) { item in
-                    SurveyObjectEditor(item: item, rooms: record.rooms ?? []) { replacement in
+                    SurveyObjectEditor(item: item, rooms: record.rooms ?? [], sharedDisto: disto) { replacement in
                         var updated = record
                         guard let index = updated.furniture?.firstIndex(where: { $0.id == replacement.id }) else { return }
                         updated.furniture?[index] = replacement
@@ -703,7 +706,7 @@ struct SurveyDetail: View {
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar { Button("Chiudi") { sheet = nil } }
                         .sheet(item: $edit3DOpening) { entry in
-                            OpeningEditor(entry: entry, record: record) { replacement in
+                            OpeningEditor(entry: entry, record: record, sharedDisto: disto) { replacement in
                                 let updated = try record.replacingOpening(replacement)
                                 try saveEdits?(updated)
                                 record = updated
@@ -750,8 +753,8 @@ struct SurveyDetail: View {
             Form {
                 Toggle("Sezione orizzontale", isOn: $sectionEnabled)
                 if sectionEnabled {
-                    TextField("Quota dal pavimento (m)", text: $sectionInput)
-                        .keyboardType(.decimalPad).accessibilityIdentifier("sectionHeightMetres")
+                    DistoDistanceField(title: "Quota dal pavimento (m)", text: $sectionInput, connection: disto,
+                                       identifier: "sectionHeightMetres")
                 }
             }
             .navigationTitle("Quota di sezione")
@@ -1516,10 +1519,11 @@ struct SurveyElevationView: View {
             }
             .onDisappear { if ownsDisto { disto.stop() } }
             .sheet(isPresented: $showSection) {
-                SurveyVerticalSectionView(record: record, initialWall: wall, saveGeometry: saveGeometry == nil ? nil : saveSoffitRecord)
+                SurveyVerticalSectionView(record: record, initialWall: wall, saveGeometry: saveGeometry == nil ? nil : saveSoffitRecord,
+                                          sharedDisto: disto)
             }
             .sheet(item: $editSoffit) { volume in
-                SurveySoffitHeightEditor(volume: volume, record: record, save: saveSoffitRecord)
+                SurveySoffitHeightEditor(volume: volume, record: record, disto: disto, save: saveSoffitRecord)
             }
             .sheet(item: $editingDistance) { target in distanceForm(target) }
             .sheet(item: $profileEditor) { entry in
@@ -1662,9 +1666,8 @@ struct SurveyElevationView: View {
     private func distanceForm(_ target: Distance) -> some View {
         NavigationStack {
             Form {
-                TextField("Metri", text: $distance).keyboardType(.decimalPad)
-                    .accessibilityIdentifier("elevationDistanceValue")
-                DistoControls(connection: disto) { distance = String($0) }
+                DistoDistanceField(title: "Metri", text: $distance, connection: disto,
+                                   identifier: "elevationDistanceValue")
                 if !distanceError.isEmpty { Text(distanceError).foregroundStyle(.red) }
             }
             .navigationTitle(target.title)
@@ -1857,11 +1860,13 @@ private struct SurveySoffitHeightEditor: View {
     @State private var problem = ""
     let volume: SurveySoffit
     let record: SurveyRecord
+    let disto: DistoConnection
     let save: (SurveyRecord) throws -> Void
 
-    init(volume: SurveySoffit, record: SurveyRecord, save: @escaping (SurveyRecord) throws -> Void) {
+    init(volume: SurveySoffit, record: SurveyRecord, disto: DistoConnection, save: @escaping (SurveyRecord) throws -> Void) {
         self.volume = volume
         self.record = record
+        self.disto = disto
         self.save = save
         _input = State(initialValue: volume.bottom.formatted(.number.grouping(.never).precision(.fractionLength(0...3))))
     }
@@ -1869,7 +1874,7 @@ private struct SurveySoffitHeightEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Altezza da pavimento (m)", text: $input).keyboardType(.decimalPad)
+                DistoDistanceField(title: "Altezza da pavimento (m)", text: $input, connection: disto)
                 LabeledContent("Quota superiore", value: SurveyCanvas.measure(volume.top))
                 if !problem.isEmpty { Text(problem).foregroundStyle(.red) }
             }
@@ -1898,6 +1903,7 @@ private struct SurveySoffitHeightEditor: View {
 struct SurveyVerticalSectionView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var record: SurveyRecord
+    @StateObject private var disto: DistoConnection
     @State private var selectedRoom: Int?
     @State private var transverse = false
     @State private var position = 0.5
@@ -1905,7 +1911,9 @@ struct SurveyVerticalSectionView: View {
     let initialWall: Int
     let saveGeometry: ((SurveyRecord) throws -> Void)?
 
-    init(record: SurveyRecord, initialWall: Int, saveGeometry: ((SurveyRecord) throws -> Void)? = nil) {
+    init(record: SurveyRecord, initialWall: Int, saveGeometry: ((SurveyRecord) throws -> Void)? = nil,
+         sharedDisto: DistoConnection? = nil) {
+        _disto = StateObject(wrappedValue: sharedDisto ?? DistoConnection())
         _record = State(initialValue: record)
         self.initialWall = initialWall
         _selectedRoom = State(initialValue: record.rooms?.firstIndex {
@@ -2022,7 +2030,7 @@ struct SurveyVerticalSectionView: View {
             .navigationTitle("Sezioni verticali")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
             .sheet(item: $editSoffit) { volume in
-                SurveySoffitHeightEditor(volume: volume, record: record) { updated in
+                SurveySoffitHeightEditor(volume: volume, record: record, disto: disto) { updated in
                     try saveGeometry?(updated)
                     record = updated
                 }

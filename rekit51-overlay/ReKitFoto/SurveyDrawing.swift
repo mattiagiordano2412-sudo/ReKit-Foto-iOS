@@ -1715,6 +1715,32 @@ struct SurveyOpening: Codable, Identifiable {
         }
     }
 
+    func resized(width: Double, height: Double, horizontal: Double, vertical: Double,
+                 fromRight: Bool, fromCeiling: Bool, wallLength: Double, wallHeight: Double?) throws -> SurveyOpening {
+        let tolerance = 0.00025
+        guard width.isFinite, width >= 0.09, wallLength.isFinite, wallLength >= 0.09 else {
+            throw SurveyError(message: "Inserisci una larghezza di almeno 9 cm e scegli una parete valida.")
+        }
+        guard height.isFinite, (0.09...15).contains(height) else {
+            throw SurveyError(message: "Inserisci un’altezza tra 9 cm e 15 m.")
+        }
+        guard horizontal.isFinite, horizontal >= 0, horizontal + width <= wallLength + tolerance else {
+            throw SurveyError(message: "Larghezza e distanza laterale superano la lunghezza della parete.")
+        }
+        let ceiling = wallHeight ?? (fromCeiling && kind.hasSill ? 2.7 : 15)
+        let clearance = kind.hasSill ? vertical : 0
+        guard clearance.isFinite, clearance >= 0, clearance + height <= ceiling + 0.001 else {
+            throw SurveyError(message: "Altezza e distanza verticale superano la quota del soffitto.")
+        }
+        var item = self
+        item.width = min(width, wallLength)
+        item.height = height
+        let available = max(0, wallLength - item.width)
+        item.offset = fromRight ? max(0, available - horizontal) : min(horizontal, available)
+        item.sill = kind.hasSill ? (fromCeiling ? max(0, ceiling - height - clearance) : clearance) : 0
+        return item
+    }
+
     func placed(clearance edge: SurveyClearance, value: Double, wallWidth: Double, ceiling: Double) throws -> SurveyOpening {
         guard value.isFinite, value >= 0 else { throw SurveyError(message: "Inserisci una quota maggiore o uguale a zero.") }
         var item = self
@@ -1790,7 +1816,7 @@ extension SurveyRecord {
     func replacingOpening(_ item: SurveyOpening) throws -> SurveyRecord {
         guard let cut = item.symbol(in: walls)?.cut else { throw SurveyError(message: "L’apertura esce dalla parete.") }
         if item.profile != nil || item.kind == .fixed || item.kind == .void {
-            let ceiling = wallHeight(item.wallIndex) ?? 2.7
+            let ceiling = wallHeight(item.wallIndex) ?? 15
             guard item.height.isFinite, item.height >= 0.09, item.level.isFinite, item.level >= 0,
                   item.level + item.height <= ceiling + 0.001 else {
                 throw SurveyError(message: "Il profilo supera l'altezza del prospetto.")
@@ -1809,10 +1835,16 @@ extension SurveyRecord {
             return min(a.end, b.end) - max(a.start, b.start) > 0.8 * min(a.end - a.start, b.end - b.start)
                 && !typed.contains { $0.symbol(in: walls).map { same($0.cut, existing) } ?? false }
         }
+        let existingOnWall = typed.first { $0.id == item.id && $0.wallIndex == item.wallIndex }
+        let previousInterval = previous.flatMap { wall.openingInterval($0) }
         if let a = candidate {
             for index in openings.indices where index != replaced {
                 guard let b = wall.openingInterval(openings[index]) else { continue }
-                if min(a.end, b.end) - max(a.start, b.start) > 0.002 {
+                let overlap = min(a.end, b.end) - max(a.start, b.start)
+                let priorOverlap = existingOnWall == nil ? 0 : previousInterval.map {
+                    max(0, min($0.end, b.end) - max($0.start, b.start))
+                } ?? 0
+                if overlap > priorOverlap + 0.002 {
                     throw SurveyError(message: "L’apertura si sovrappone a un’altra apertura sulla parete.")
                 }
             }
