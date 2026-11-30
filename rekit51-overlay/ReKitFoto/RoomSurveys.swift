@@ -1403,6 +1403,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private let worldSession = ARSession()
     private let soffitOverlay = CAShapeLayer()
+    private let soffitJunction = CAShapeLayer()
     private let soffitHatch = CAShapeLayer()
     private let soffitHatchMask = CAShapeLayer()
     private var captureControls: UIStackView?
@@ -1524,6 +1525,15 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                     self.soffitHatch.mask = self.soffitHatchMask
                     capture.layer.addSublayer(self.soffitHatch)
                     capture.layer.addSublayer(self.soffitOverlay)
+                    self.soffitJunction.strokeColor = UIColor.systemOrange.cgColor
+                    self.soffitJunction.fillColor = nil
+                    self.soffitJunction.lineWidth = 3.5
+                    self.soffitJunction.lineCap = .round
+                    self.soffitJunction.shadowColor = UIColor.black.cgColor
+                    self.soffitJunction.shadowOpacity = 0.85
+                    self.soffitJunction.shadowRadius = 2
+                    self.soffitJunction.shadowOffset = .zero
+                    capture.layer.addSublayer(self.soffitJunction)
                     self.view.layoutIfNeeded()
                     self.refreshCaptureButton()
                     self.beginLiDARWhenReady()
@@ -1802,6 +1812,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard let capture = lidar, let orientation = view.window?.windowScene?.interfaceOrientation,
               case .normal = frame.camera.trackingState else {
             soffitOverlay.path = nil
+            soffitJunction.path = nil
             soffitHatchMask.path = nil
             return
         }
@@ -1820,6 +1831,21 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         for edge in liveSoffits.edges {
             guard let a = screen(edge.start), let b = screen(edge.end) else { continue }
             path.move(to: a); path.addLine(to: b)
+        }
+        let joints = CGMutablePath()
+        func cameraZ(_ point: SIMD3<Float>) -> Float {
+            (inverse * SIMD4(point.x, point.y, point.z, 1)).z
+        }
+        for edge in liveSoffits.junctions {
+            let aZ = cameraZ(edge.start), bZ = cameraZ(edge.end)
+            let clip: Float = -0.15
+            guard min(aZ, bZ) < clip else { continue }
+            let delta = edge.end - edge.start
+            let a = aZ < clip ? edge.start : edge.start + delta * ((clip - aZ) / (bZ - aZ))
+            let b = bZ < clip ? edge.end : edge.start + delta * ((clip - aZ) / (bZ - aZ))
+            guard let start = screen(a), let end = screen(b) else { continue }
+            joints.move(to: start)
+            joints.addLine(to: end)
         }
         let mask = CGMutablePath()
         for cell in liveSoffits.cells {
@@ -1844,6 +1870,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         soffitHatch.path = hatch
         soffitOverlay.frame = capture.bounds
         soffitOverlay.path = path
+        soffitJunction.frame = capture.bounds
+        soffitJunction.path = joints
         CATransaction.commit()
     }
 
@@ -1865,6 +1893,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         startupTimeout = nil
         recordingIndicator.isHidden = true
         soffitOverlay.path = nil
+        soffitJunction.path = nil
         soffitHatchMask.path = nil
         videoTimer?.invalidate()
         videoTimer = nil

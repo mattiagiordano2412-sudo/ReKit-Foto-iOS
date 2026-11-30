@@ -108,6 +108,10 @@ import Foundation
         let live = SurveyLiveSoffits.detect(highMesh + loweredMesh + floorMesh, risers: risers,
                                            minimumHeight: 1.75, ceiling: nil)
         precondition(live.profiles == 1 && live.cells.contains { Set($0.map { $0.y }).count == 2 })
+        precondition(live.junctions.contains {
+            abs($0.start.y - 2.80) < 0.01 && abs($0.end.y - 2.80) < 0.01
+                && abs($0.end.x - $0.start.x) >= 0.45
+        })
         precondition(live.containsUnderside(SIMD3(0.25, 2.47, 1.35)))
         precondition(live.containsRiser(SIMD3(0.25, 2.56, 1.29), normal: SIMD3(0, 0, 1)))
         precondition(!live.containsRiser(SIMD3(0.25, 2.20, 1.29), normal: SIMD3(0, 0, 1)))

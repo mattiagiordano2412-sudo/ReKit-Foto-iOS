@@ -571,10 +571,11 @@ enum SurveyLiveSoffits {
         let profiles: Int
         let edges: [Edge]
         let cells: [[SIMD3<Float>]]
+        let junctions: [Edge]
         fileprivate let undersideLevels: [Cell: [Float]]
         fileprivate let riserFaces: [Cell: [RiserFace]]
         fileprivate let angle: Float
-        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [],
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], junctions: [],
                                 undersideLevels: [:], riserFaces: [:], angle: 0)
 
         func containsRiser(_ point: SIMD3<Float>, normal: SIMD3<Float>) -> Bool {
@@ -649,6 +650,7 @@ enum SurveyLiveSoffits {
         }, by: { cell(at: $0.center) })
         var edges: [Edge] = []
         var faces: [[SIMD3<Float>]] = []
+        var junctions: [Edge] = []
         var undersideLevels: [Cell: [Float]] = [:]
         var riserFaces: [Cell: [RiserFace]] = [:]
         var profiles = 0
@@ -678,7 +680,13 @@ enum SurveyLiveSoffits {
                 let area = points.reduce(Float.zero) { $0 + $1.area }
                 guard component.count >= 2, points.count >= 4, area >= 0.045 else { continue }
                 let y = points.reduce(Float.zero) { $0 + $1.point.y } / Float(points.count)
-                var confirmed: [Cell: [Int: ClosedRange<Float>]] = [:]
+                struct SideEvidence {
+                    let bottom: Float
+                    let sampledTop: Float
+                    let ceiling: Float
+                    let plane: Float
+                }
+                var confirmed: [Cell: [Int: SideEvidence]] = [:]
                 for cell in component {
                     for (index, side) in sides.enumerated() {
                         let outside = Cell(x: cell.x + side.0, z: cell.z + side.1)
@@ -700,7 +708,10 @@ enum SurveyLiveSoffits {
                         let low = max(y - 0.04, lowest)
                         let high = min(upperY, highest)
                         guard high - low >= 0.03 else { continue }
-                        confirmed[cell, default: [:]][index] = low...high
+                        let coordinates = observed.map { side.0 == 0 ? $0.center.z : $0.center.x }.sorted()
+                        let plane = coordinates[coordinates.count / 2]
+                        confirmed[cell, default: [:]][index] = SideEvidence(bottom: low, sampledTop: high,
+                            ceiling: upperY, plane: plane)
                     }
                 }
                 guard confirmed.count >= 2 else { continue }
@@ -721,12 +732,16 @@ enum SurveyLiveSoffits {
                         guard !visible.contains(Cell(x: cell.x + side.0, z: cell.z + side.1)) else { continue }
                         let a = corners[index], b = corners[(index + 1) % 4]
                         edges.append(.init(start: a, end: b))
-                        if let extent = confirmed[cell]?[index] {
-                            let lowerA = SIMD3(a.x, extent.lowerBound, a.z), lowerB = SIMD3(b.x, extent.lowerBound, b.z)
-                            let upperA = SIMD3(a.x, extent.upperBound, a.z), upperB = SIMD3(b.x, extent.upperBound, b.z)
+                        if let evidence = confirmed[cell]?[index] {
+                            func onSide(_ p: SIMD3<Float>, height: Float) -> SIMD3<Float> {
+                                side.0 == 0 ? SIMD3(p.x, height, evidence.plane)
+                                    : SIMD3(evidence.plane, height, p.z)
+                            }
+                            let lowerA = onSide(a, height: evidence.bottom), lowerB = onSide(b, height: evidence.bottom)
+                            let upperA = onSide(a, height: evidence.ceiling), upperB = onSide(b, height: evidence.ceiling)
                             faces.append([lowerA, lowerB, upperB, upperA])
-                            edges.append(.init(start: upperA, end: upperB))
-                            let face = RiserFace(a: a, b: b, low: extent.lowerBound, high: extent.upperBound)
+                            junctions.append(.init(start: upperA, end: upperB))
+                            let face = RiserFace(a: lowerA, b: lowerB, low: evidence.bottom, high: evidence.sampledTop)
                             for dx in -1...1 {
                                 for dz in -1...1 {
                                     riserFaces[Cell(x: cell.x + dx, z: cell.z + dz), default: []].append(face)
@@ -740,7 +755,47 @@ enum SurveyLiveSoffits {
         return .init(ceiling: top, profiles: profiles,
                      edges: edges.map { Edge(start: rotated($0.start, by: angle), end: rotated($0.end, by: angle)) },
                      cells: faces.map { $0.map { rotated($0, by: angle) } },
+                     junctions: mergeJunctions(junctions).map { Edge(start: rotated($0.start, by: angle),
+                                                                    end: rotated($0.end, by: angle)) },
                      undersideLevels: undersideLevels, riserFaces: riserFaces, angle: angle)
+    }
+
+    private static func mergeJunctions(_ edges: [Edge]) -> [Edge] {
+        struct Run {
+            let horizontal: Bool
+            var plane: Float
+            var height: Float
+            let start: Float
+            var end: Float
+            var weight: Float
+        }
+        let runs = edges.map { edge -> Run in
+            let horizontal = abs(edge.end.x - edge.start.x) > abs(edge.end.z - edge.start.z)
+            let a = horizontal ? edge.start.x : edge.start.z
+            let b = horizontal ? edge.end.x : edge.end.z
+            return Run(horizontal: horizontal, plane: horizontal ? edge.start.z : edge.start.x,
+                       height: edge.start.y, start: min(a, b), end: max(a, b), weight: abs(b - a))
+        }.sorted { $0.start < $1.start }
+        var merged: [Run] = []
+        for run in runs {
+            if let index = merged.lastIndex(where: {
+                $0.horizontal == run.horizontal && abs($0.plane - run.plane) <= 0.065
+                    && abs($0.height - run.height) <= 0.055 && run.start <= $0.end + 0.18
+            }) {
+                var previous = merged[index]
+                let total = previous.weight + run.weight
+                previous.plane = (previous.plane * previous.weight + run.plane * run.weight) / total
+                previous.height = (previous.height * previous.weight + run.height * run.weight) / total
+                previous.weight = total
+                previous.end = max(previous.end, run.end)
+                merged[index] = previous
+            } else { merged.append(run) }
+        }
+        return merged.map {
+            let a = $0.horizontal ? SIMD3($0.start, $0.height, $0.plane) : SIMD3($0.plane, $0.height, $0.start)
+            let b = $0.horizontal ? SIMD3($0.end, $0.height, $0.plane) : SIMD3($0.plane, $0.height, $0.end)
+            return Edge(start: a, end: b)
+        }
     }
 }
 
@@ -1104,8 +1159,8 @@ struct SurveyRecord: Codable, Identifiable {
                         }
                     }
                 }.filter { $0 >= measured + 0.04 && $0 <= top + 0.14 }.sorted()
-                let volumeTop = recordedTops.isEmpty ? top
-                    : max(measured + 0.04, min(top, recordedTops[(recordedTops.count - 1) * 9 / 10]))
+                let upperSide = recordedTops.isEmpty ? top : recordedTops[(recordedTops.count - 1) * 9 / 10]
+                let volumeTop = top - upperSide <= 0.14 ? top : max(measured + 0.04, upperSide)
                 let bottom = soffitHeights?[id] ?? measured
                 func center(_ left: Int, _ right: Int, _ start: Int, _ end: Int) -> SurveyPoint {
                     let u = Double(left + right + 1) * grid / 2
