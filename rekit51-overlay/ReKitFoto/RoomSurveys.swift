@@ -583,7 +583,7 @@ struct SurveyCanvas: View {
                     let count = Double(polygon.count)
                     let center = point(polygon.reduce(0) { $0 + $1.x } / count,
                                        polygon.reduce(0) { $0 + $1.z } / count)
-                    context.draw(Text(title).font(.caption.weight(.semibold)).foregroundColor(rekitBlue), at: center)
+                    SurveyDimension.label(context, text: title, at: center, color: .black)
                 }
                 if showDimensions {
                     drawDiagonals(context, projection: projection)
@@ -649,12 +649,12 @@ struct SurveyCanvas: View {
                             Text(quote.kind == .angle
                                  ? quote.value.formatted(.number.precision(.fractionLength(0...1))) + "°"
                                  : Self.measure(quote.value))
-                                .font(.caption.weight(.semibold))
+                                .font(.system(size: 13, weight: .semibold))
                                 .padding(.horizontal, 5).padding(.vertical, 4)
                                 .background(.white, in: RoundedRectangle(cornerRadius: 5))
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(rekitBlue)
+                        .foregroundStyle(.black)
                         .accessibilityHint("Tocca per modificare la quota")
                         .position(quote.kind == .angle ? end : CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2))
                     }
@@ -872,6 +872,11 @@ struct SurveyCanvas: View {
                 SurveyDimension.draw(context, a: segment.a, b: segment.b, offset: segment.offset,
                                      label: Self.measure(segment.meters), color: index == 1 ? .black : rekitBlue)
             } else if index != 1 {
+                let reference = Path { path in
+                    path.move(to: segment.a)
+                    path.addLine(to: CGPoint(x: segment.a.x + segment.offset.dx, y: segment.a.y + segment.offset.dy))
+                }
+                context.stroke(reference, with: .color(rekitBlue), lineWidth: 0.8)
                 SurveyDimension.label(context, text: Self.measure(0),
                                       at: CGPoint(x: segment.a.x + segment.offset.dx,
                                                   y: segment.a.y + segment.offset.dy), color: rekitBlue)
@@ -1064,10 +1069,10 @@ enum SurveyDimension {
     }
 
     static func label(_ context: GraphicsContext, text label: String, at center: CGPoint, color: Color) {
-        let text = context.resolve(Text(label).font(.system(size: 11, weight: .semibold)).foregroundColor(color))
+        let text = context.resolve(Text(label).font(.system(size: 12, weight: .semibold)).foregroundColor(.black))
         let bounds = text.measure(in: CGSize(width: 160, height: 36))
-        context.fill(Path(roundedRect: CGRect(x: center.x - bounds.width / 2 - 3, y: center.y - bounds.height / 2 - 1,
-                     width: bounds.width + 6, height: bounds.height + 2), cornerRadius: 2),
+        context.fill(Path(roundedRect: CGRect(x: center.x - bounds.width / 2 - 4, y: center.y - bounds.height / 2 - 2,
+                     width: bounds.width + 8, height: bounds.height + 4), cornerRadius: 2),
                      with: .color(.white))
         context.draw(text, at: center)
     }

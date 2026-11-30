@@ -104,7 +104,7 @@ struct Home: View {
                             Spacer()
                             Image(systemName: "chevron.right").accessibilityHidden(true)
                         }.padding(15).background(tint, in: RoundedRectangle(cornerRadius: 18))
-                    }.buttonStyle(.plain).foregroundStyle(rekitBlue)
+                    }.buttonStyle(.plain).foregroundStyle(.primary)
                         .accessibilityIdentifier("openFurnitureLibrary")
                     Button { sheet = .archive } label: {
                         HStack {
@@ -116,7 +116,7 @@ struct Home: View {
                             Spacer()
                             Image(systemName: "chevron.right").accessibilityHidden(true)
                         }.padding(15).background(tint, in: RoundedRectangle(cornerRadius: 18))
-                    }.buttonStyle(.plain).foregroundStyle(rekitBlue).disabled(project == nil || busy)
+                    }.buttonStyle(.plain).foregroundStyle(.primary).disabled(project == nil || busy)
                     photoCard
                     deliveryCard
                 }.padding(20)
@@ -255,7 +255,7 @@ struct Home: View {
 
     private func card<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 19, weight: .semibold)).foregroundStyle(rekitBlue)
+            Text(title).font(.system(size: 19, weight: .semibold)).foregroundStyle(.primary)
             content()
         }.padding(16).frame(maxWidth: .infinity, alignment: .leading)
             .background(.white, in: RoundedRectangle(cornerRadius: 18))
