@@ -1415,6 +1415,9 @@ struct SurveyObjectEditor: View {
                 if importedModelID == nil {
                     if let bundled = item.bundledModel {
                         LabeledContent("Modello di libreria", value: bundled.details.name)
+                        if let url = SurveyImportedModel.bundledURL(bundled) {
+                            SurveyImportedPreview(url: url).frame(height: 185).id(bundled.id)
+                        }
                     } else if group != .fixtures {
                         Picker("Libreria arredi", selection: $libraryModel) {
                             Text("Automatico").tag(nil as SurveyFurnitureModel?)

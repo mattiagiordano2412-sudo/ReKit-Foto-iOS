@@ -138,7 +138,7 @@ enum SurveyPersonalLibrary {
     }
 
     static func loadAsset(_ url: URL) -> (node: SCNNode, width: Double, depth: Double, height: Double)? {
-        guard let scene = try? SCNScene(url: url, options: [.flattenScene: false]) else { return nil }
+        guard let scene = try? SCNScene(url: url, options: [.flattenScene: false, .convertToYUp: true]) else { return nil }
         let asset = SCNNode()
         for node in scene.rootNode.childNodes { asset.addChildNode(node.clone()) }
         asset.enumerateChildNodes { node, _ in
@@ -178,15 +178,16 @@ struct SurveyImportedModel: Identifiable {
         let existing = SurveyPersonalLibrary.modelURL(id)
         if FileManager.default.fileExists(atPath: existing.path) { return existing }
         let folder = directory.appendingPathComponent(id.uuidString, isDirectory: true)
-        return (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil))?
-            .first { supportedExtensions.contains($0.pathExtension.lowercased()) }
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        if let usdz = files.first(where: { $0.pathExtension.lowercased() == "usdz" }) { return usdz }
+        return files.first { $0.pathExtension.lowercased() == "obj" }
     }
 
     static func list() -> [Self] {
         let folders = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
         let imported = folders.compactMap { folder -> Self? in
             guard let id = UUID(uuidString: folder.lastPathComponent), let url = file(for: id) else { return nil }
-            return Self(id: id, url: url)
+            return Self(id: id, url: convertedOBJ(url))
         }
         let existing = SurveyPersonalLibrary.models().map {
             Self(id: $0.id, url: SurveyPersonalLibrary.modelURL($0.id), title: $0.name)
@@ -207,26 +208,53 @@ struct SurveyImportedModel: Identifiable {
         try manager.createDirectory(at: folder, withIntermediateDirectories: true)
         do {
             try manager.copyItem(at: source, to: url)
-            guard let (_, _, size) = geometry(at: url) else { throw CocoaError(.fileReadCorruptFile) }
-            return (Self(id: id, url: url), size)
+            let modelURL = convertedOBJ(url)
+            guard let (_, _, size) = geometry(at: modelURL) else { throw CocoaError(.fileReadCorruptFile) }
+            return (Self(id: id, url: modelURL), size)
         } catch {
             try? manager.removeItem(at: folder)
             throw error
         }
     }
 
+    static func bundledURL(_ model: SurveyBundledFurniture) -> URL? {
+        Bundle.main.url(forResource: model.rawValue, withExtension: "usdz", subdirectory: "SurveyAssets/Furniture")
+    }
+
+    private static func convertedOBJ(_ url: URL) -> URL {
+        guard url.pathExtension.lowercased() == "obj" else { return url }
+        let destination = url.deletingPathExtension().appendingPathExtension("usdz")
+        if MDLAsset.canExportFileExtension("usdz") {
+            let asset = MDLAsset(url: url)
+            if asset.count > 0 {
+                asset.loadTextures()
+                try? asset.export(to: destination)
+            }
+        }
+        if geometry(at: destination) != nil { return destination }
+        try? FileManager.default.removeItem(at: destination)
+        if let file = try? Data(contentsOf: url), let source = String(data: file, encoding: .utf8),
+           let layer = SurveyOBJPackage.layer(source) {
+            try? StoredZIP.write([("Furniture.usda", layer)], to: destination, usdAlignment: true)
+            if geometry(at: destination) != nil { return destination }
+            try? FileManager.default.removeItem(at: destination)
+        }
+        return url
+    }
+
     typealias Size = (width: Double, height: Double, depth: Double)
 
     static func geometry(at url: URL, convertUnits: Bool = true) -> (SCNNode, (min: SCNVector3, max: SCNVector3), Size)? {
         var options: [SCNSceneSource.LoadingOption: Any] = [.flattenScene: false]
+        options[.convertToYUp] = true
         if convertUnits {
-            options[.convertToYUp] = true
             options[.convertUnitsToMeters] = 1.0
         }
         let scene: SCNScene
         if url.pathExtension.lowercased() == "obj" {
             let model = MDLAsset(url: url)
             guard model.count > 0 else { return nil }
+            model.loadTextures()
             scene = SCNScene(mdlAsset: model)
         } else {
             guard let loaded = try? SCNScene(url: url, options: options) else { return nil }
@@ -295,7 +323,7 @@ struct SurveyFurnitureLibrary: View {
                         Label("Importa modelli 3D", systemImage: "plus")
                     }.accessibilityIdentifier("importFurnitureModels")
                 } footer: {
-                    Text("Seleziona uno o più file USDZ o OBJ. Gli arredi saranno disponibili in tutti i rilievi di questo dispositivo.")
+                    Text("Seleziona file USDZ o OBJ. Gli arredi importati sono disponibili in tutti i rilievi di questo dispositivo.")
                 }
                 Section("Modelli personali") {
                     if models.isEmpty {
@@ -314,7 +342,13 @@ struct SurveyFurnitureLibrary: View {
                     if !entries.isEmpty {
                         Section(category) {
                             ForEach(entries) { model in
-                                LabeledContent(model.details.name, value: "OBJ")
+                                if let url = SurveyImportedModel.bundledURL(model) {
+                                    NavigationLink {
+                                        SurveyImportedPreview(url: url).navigationTitle(model.details.name)
+                                    } label: {
+                                        LabeledContent(model.details.name, value: "USDZ")
+                                    }
+                                }
                             }
                         }
                     }
@@ -1433,6 +1467,11 @@ struct SurveyElevationView: View {
     let saveGeometry: ((SurveyRecord) throws -> Void)?
 
     private enum DrawMode { case rectangle, polygon }
+    @State private var elevationZoom = 1.0
+    @State private var elevationPan = CGSize.zero
+    @GestureState private var pinchScale = 1.0
+    @GestureState private var panDelta = CGSize.zero
+    @State private var editedProfile: SurveyOpening?
     private enum Distance: Identifiable {
         case height, clearance(SurveyClearance)
         var title: String {
@@ -1484,6 +1523,7 @@ struct SurveyElevationView: View {
                     }
                     let soffits = wallSoffits
                     drawing(soffits: soffits).frame(height: 310).listRowInsets(EdgeInsets())
+                    elevationZoomControls
                     Button { showSection = true } label: {
                         Label("Sezioni longitudinali e trasversali", systemImage: "square.split.2x1")
                     }
@@ -1529,7 +1569,8 @@ struct SurveyElevationView: View {
             }
             .navigationTitle("Prospetti")
             .onChange(of: wall) { _ in
-                vertices = []; drawMode = nil; selectedID = nil; problem = ""
+                vertices = []; drawMode = nil; selectedID = nil; editedProfile = nil; problem = ""
+                changeZoom(1)
             }
             .onDisappear { if ownsDisto { disto.stop() } }
             .sheet(isPresented: $showSection) {
@@ -1599,17 +1640,27 @@ struct SurveyElevationView: View {
 
     @ViewBuilder private var profileControls: some View {
         if let drawMode {
-            Picker("Tipo serramento", selection: $kind) {
-                Text(SurveyOpeningKind.fixed.rawValue).tag(SurveyOpeningKind.fixed)
-                Text(SurveyOpeningKind.void.rawValue).tag(SurveyOpeningKind.void)
+            if editedProfile == nil {
+                Picker("Tipo serramento", selection: $kind) {
+                    Text(SurveyOpeningKind.fixed.rawValue).tag(SurveyOpeningKind.fixed)
+                    Text(SurveyOpeningKind.void.rawValue).tag(SurveyOpeningKind.void)
+                }
             }
-            Text(drawMode == .rectangle ? "Tocca due angoli opposti nel prospetto." : "Tocca i vertici in ordine, poi chiudi il contorno.")
+            Text(drawMode == .rectangle
+                 ? "Tocca due angoli opposti nel prospetto. Trascina i punti blu per correggerli."
+                 : "Tocca per aggiungere un vertice. Trascina un punto blu per spostarlo.")
                 .font(.footnote)
             HStack {
                 Button("Annulla vertice") { if !vertices.isEmpty { vertices.removeLast() }; problem = "" }
                     .disabled(vertices.isEmpty).buttonStyle(.borderless)
                 Spacer()
-                Button("Annulla disegno") { self.drawMode = nil; vertices = []; problem = "" }.buttonStyle(.borderless)
+                Button("Annulla disegno") {
+                    selectedID = editedProfile?.id
+                    self.drawMode = nil
+                    vertices = []
+                    editedProfile = nil
+                    problem = ""
+                }.buttonStyle(.borderless)
             }
             Button("Salva contorno", action: finishProfile)
                 .disabled(profileVertices.count < 3).accessibilityIdentifier("commitElevationProfile")
@@ -1627,6 +1678,13 @@ struct SurveyElevationView: View {
                                 value: SurveyCanvas.measure(entry.clearance(edge, wallWidth: wallWidth, ceiling: wallHeight)))
                         }.accessibilityIdentifier("elevationClearance-" + edge.rawValue)
                     }
+                    if entry.profile != nil {
+                        Button("Modifica vertici") {
+                            begin(.polygon)
+                            editedProfile = entry
+                            vertices = wallPoints(entry)
+                        }
+                    }
                     Button("Misure e profilo") { profileEditor = entry }
                 }
             }
@@ -1635,6 +1693,7 @@ struct SurveyElevationView: View {
 
     private func begin(_ mode: DrawMode) {
         drawMode = mode
+        editedProfile = nil
         vertices = []
         selectedID = nil
         problem = ""
@@ -1648,9 +1707,19 @@ struct SurveyElevationView: View {
 
     private func finishProfile() {
         do {
-            let entry = try SurveyOpeningProfile.make(profileVertices, kind: kind, wall: wall,
-                                                      width: wallWidth, ceiling: wallHeight)
+            let profile = try SurveyOpeningProfile.make(profileVertices, kind: editedProfile?.kind ?? kind, wall: wall,
+                                                        width: wallWidth, ceiling: wallHeight)
+            var entry = editedProfile ?? profile
+            if !entry.kind.hasSill && profile.sill > 0 {
+                throw SurveyError(message: "Il serramento deve toccare il pavimento.")
+            }
+            entry.offset = profile.offset
+            entry.width = profile.width
+            entry.height = profile.height
+            entry.sill = profile.sill
+            entry.profile = profile.profile
             try saveOpening(entry)
+            editedProfile = nil
             drawMode = nil
             vertices = []
             problem = ""
@@ -1718,14 +1787,46 @@ struct SurveyElevationView: View {
     private struct Prospetto {
         let rect: CGRect
         let scale: Double
-        init?(size: CGSize, width: Double, height: Double) {
+        init?(size: CGSize, width: Double, height: Double, zoom: Double, pan: CGSize) {
             guard width > 0, height > 0, size.width > 108, size.height > 90 else { return nil }
-            scale = min((size.width - 108) / width, (size.height - 90) / height)
+            scale = min((size.width - 108) / width, (size.height - 90) / height) * zoom
             let w = width * scale, h = height * scale
-            rect = CGRect(x: (size.width - w) / 2, y: (size.height - h) / 2, width: w, height: h)
+            rect = CGRect(x: (size.width - w) / 2 + pan.width, y: (size.height - h) / 2 + pan.height, width: w, height: h)
         }
         func screen(_ p: SurveyPoint) -> CGPoint { .init(x: rect.minX + p.x * scale, y: rect.maxY - p.z * scale) }
         func local(_ p: CGPoint) -> SurveyPoint { .init(x: (p.x - rect.minX) / scale, z: (rect.maxY - p.y) / scale) }
+    }
+
+    private var elevationZoomControls: some View {
+        HStack {
+            Button { changeZoom(elevationZoom / 1.5) } label: { Image(systemName: "minus.magnifyingglass") }
+                .accessibilityLabel("Riduci zoom").disabled(elevationZoom <= 1)
+            Spacer()
+            Button { changeZoom(1) } label: { Text(elevationZoom, format: .percent.precision(.fractionLength(0))) }
+                .accessibilityLabel("Ripristina zoom").disabled(elevationZoom <= 1)
+            Spacer()
+            Button { changeZoom(elevationZoom * 1.5) } label: { Image(systemName: "plus.magnifyingglass") }
+                .accessibilityLabel("Aumenta zoom").disabled(elevationZoom >= 6)
+        }.buttonStyle(.borderless)
+    }
+
+    private func boundedPan(_ offset: CGSize, size: CGSize, zoom: Double) -> CGSize {
+        let maxX = size.width * (zoom - 1) / 2
+        let maxY = size.height * (zoom - 1) / 2
+        return CGSize(width: min(maxX, max(-maxX, offset.width)),
+                      height: min(maxY, max(-maxY, offset.height)))
+    }
+
+    private func changeZoom(_ zoom: Double) {
+        elevationZoom = min(6, max(1, zoom))
+        elevationPan = boundedPan(elevationPan, size: drawingSize, zoom: elevationZoom)
+    }
+
+    private func projection(_ size: CGSize) -> Prospetto? {
+        let zoom = min(6, max(1, elevationZoom * pinchScale))
+        let offset = CGSize(width: elevationPan.width + panDelta.width, height: elevationPan.height + panDelta.height)
+        return Prospetto(size: size, width: wallWidth, height: wallHeight, zoom: zoom,
+                         pan: boundedPan(offset, size: size, zoom: zoom))
     }
 
     @State private var movingQuote: SurveyClearance?
@@ -1774,11 +1875,11 @@ struct SurveyElevationView: View {
 
     private func drawing(soffits: [(volume: SurveySoffit, lo: Double, hi: Double)]) -> some View {
         Canvas { context, size in
-            guard let view = Prospetto(size: size, width: wallWidth, height: wallHeight) else { return }
+            guard let view = projection(size) else { return }
             context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
             context.fill(Path(view.rect), with: .color(.secondary.opacity(0.09)))
             context.stroke(Path(view.rect), with: .color(.black), lineWidth: 1.3)
-            for entry in entries { drawFrame(entry, in: view, context: context) }
+            for entry in entries where entry.id != editedProfile?.id { drawFrame(entry, in: view, context: context) }
             for item in soffits {
                 guard item.volume.bottom < wallHeight else { continue }
                 let a = view.screen(.init(x: item.lo, z: min(wallHeight, item.volume.top)))
@@ -1793,10 +1894,6 @@ struct SurveyElevationView: View {
                 let points = profileVertices
                 let path = polygon(points, view: view, closed: points.count >= 3)
                 context.stroke(path, with: .color(.blue), style: .init(lineWidth: 1.4, dash: [4, 3]))
-                for vertex in vertices {
-                    let p = view.screen(vertex)
-                    context.fill(Path(ellipseIn: CGRect(x: p.x - 3, y: p.y - 3, width: 6, height: 6)), with: .color(.blue))
-                }
             }
             let active = drawMode == nil ? selection.map(wallPoints) ?? [] : profileVertices
             for quote in quotes(for: active, in: view) {
@@ -1807,10 +1904,37 @@ struct SurveyElevationView: View {
             }
         }.contentShape(Rectangle())
             .gesture(SpatialTapGesture().onEnded { value in tapProspetto(value.location) })
+            .simultaneousGesture(DragGesture(minimumDistance: 8)
+                .updating($panDelta) { value, offset, _ in offset = value.translation }
+                .onEnded { value in
+                    let offset = CGSize(width: elevationPan.width + value.translation.width,
+                                        height: elevationPan.height + value.translation.height)
+                    elevationPan = boundedPan(offset, size: drawingSize, zoom: elevationZoom)
+                }, including: elevationZoom > 1 ? .all : .none)
             .overlay {
                 GeometryReader { proxy in
+                    if drawMode != nil, let view = projection(proxy.size) {
+                        ForEach(vertices.indices, id: \.self) { index in
+                            let point = view.screen(vertices[index])
+                            if CGRect(origin: .zero, size: proxy.size).contains(point) {
+                                Circle().fill(.blue).frame(width: 10, height: 10)
+                                    .frame(width: 32, height: 32).contentShape(Rectangle())
+                                    .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .named("elevationViewport"))
+                                        .onChanged { value in
+                                            guard vertices.indices.contains(index) else { return }
+                                            let location = CGPoint(
+                                                x: min(max(1, value.location.x), proxy.size.width - 1),
+                                                y: min(max(1, value.location.y), proxy.size.height - 1)
+                                            )
+                                            vertices[index] = snapped(view.local(location))
+                                            problem = ""
+                                        })
+                                    .position(point)
+                            }
+                        }
+                    }
                     if saveGeometry != nil, drawMode == nil, let item = selection,
-                       let view = Prospetto(size: proxy.size, width: wallWidth, height: wallHeight) {
+                       let view = projection(proxy.size) {
                         let labels = quotes(for: wallPoints(item), in: view).filter {
                             item.kind.hasSill || $0.edge == .left || $0.edge == .right
                         }
@@ -1836,6 +1960,11 @@ struct SurveyElevationView: View {
             }
             .overlay { GeometryReader { proxy in Color.clear.onAppear { drawingSize = proxy.size }
                 .onChange(of: proxy.size) { drawingSize = $0 }.allowsHitTesting(false) } }
+            .simultaneousGesture(MagnificationGesture()
+                .updating($pinchScale) { scale, value, _ in value = Double(scale) }
+                .onEnded { changeZoom(elevationZoom * Double($0)) })
+            .coordinateSpace(name: "elevationViewport")
+            .clipped()
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Prospetto quotato").accessibilityIdentifier("surveyElevationCanvas")
     }
@@ -1857,18 +1986,20 @@ struct SurveyElevationView: View {
 
     @State private var drawingSize = CGSize.zero
 
+    private func snapped(_ point: SurveyPoint) -> SurveyPoint {
+        func snap(_ value: Double, at maximum: Double) -> Double {
+            if value < 0.04 { return 0 }
+            if maximum - value < 0.04 { return maximum }
+            return min(maximum, max(0, (value * 100).rounded() / 100))
+        }
+        return .init(x: snap(point.x, at: wallWidth), z: snap(point.z, at: wallHeight))
+    }
+
     private func tapProspetto(_ location: CGPoint) {
-        guard let view = Prospetto(size: drawingSize, width: wallWidth, height: wallHeight) else { return }
+        guard let view = projection(drawingSize) else { return }
         if let mode = drawMode {
             guard view.rect.insetBy(dx: -8, dy: -8).contains(location) else { return }
-            var point = view.local(location)
-            func snap(_ value: Double, at maximum: Double) -> Double {
-                if value < 0.04 { return 0 }
-                if maximum - value < 0.04 { return maximum }
-                return min(maximum, max(0, (value * 100).rounded() / 100))
-            }
-            point.x = snap(point.x, at: wallWidth)
-            point.z = snap(point.z, at: wallHeight)
+            let point = snapped(view.local(location))
             if mode == .rectangle && vertices.count == 2 { vertices = [] }
             if vertices.count < 32, (vertices.last?.distance(to: point) ?? 1) >= 0.025 { vertices.append(point) }
             problem = ""
@@ -2570,12 +2701,16 @@ private struct SurveyModelView: UIViewRepresentable {
             let width = front.length, depth = item.outline[1].length, height = item.heightM ?? 0.8
             let shape = SurveyMaterials.furnishing(item, width: width, depth: depth, height: height)
             let node = SCNNode()
-            let aligned = SCNNode()
+            let grounded = SCNNode()
             if item.mirrored == true { shape.scale.x = -abs(shape.scale.x) }
-            aligned.addChildNode(shape)
-            let base = aligned.boundingBox.min.y
-            aligned.position.y = base.isFinite ? -base : Float(height / 2)
-            node.addChildNode(aligned)
+            grounded.addChildNode(shape)
+            let bounds = grounded.boundingBox
+            grounded.position = SCNVector3(
+                -Double(bounds.min.x + bounds.max.x) / 2,
+                bounds.min.y.isFinite ? -Double(bounds.min.y) : height / 2,
+                -Double(bounds.min.z + bounds.max.z) / 2
+            )
+            node.addChildNode(grounded)
             node.name = "Arredo:" + item.id.uuidString
             node.position = SCNVector3(item.center.x, 0, item.center.z)
             node.eulerAngles = SCNVector3(0, -item.angle, 0)
@@ -3064,10 +3199,12 @@ private enum SurveyMaterials {
     private static func scaledFurnishing(_ url: URL, width: Double, depth: Double, height: Double, convertUnits: Bool = true) -> SCNNode? {
         guard let (asset, bounds, size) = SurveyImportedModel.geometry(at: url, convertUnits: convertUnits) else { return nil }
         let normalizing = SCNNode()
-        asset.position = SCNVector3(-Double(bounds.min.x + bounds.max.x) / 2,
-                                    -Double(bounds.min.y + bounds.max.y) / 2,
-                                    -Double(bounds.min.z + bounds.max.z) / 2)
-        normalizing.addChildNode(asset)
+        let centered = SCNNode()
+        centered.position = SCNVector3(-Double(bounds.min.x + bounds.max.x) / 2,
+                                       -Double(bounds.min.y + bounds.max.y) / 2,
+                                       -Double(bounds.min.z + bounds.max.z) / 2)
+        centered.addChildNode(asset)
+        normalizing.addChildNode(centered)
         normalizing.scale = SCNVector3(width / size.width, height / size.height, depth / size.depth)
         return normalizing
     }
@@ -3078,7 +3215,7 @@ private enum SurveyMaterials {
             return model
         }
         if let bundled = item.bundledModel,
-           let url = Bundle.main.url(forResource: bundled.rawValue, withExtension: "obj", subdirectory: "SurveyAssets/Furniture"),
+           let url = SurveyImportedModel.bundledURL(bundled),
            let model = scaledFurnishing(url, width: w, depth: d, height: h) {
             return model
         }

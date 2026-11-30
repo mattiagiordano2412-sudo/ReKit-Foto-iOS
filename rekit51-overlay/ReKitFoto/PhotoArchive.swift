@@ -234,7 +234,7 @@ struct PhotoArchive {
 
 // ZIP standard con metodo "store". I JPEG sono già compressi.
 enum StoredZIP {
-    static func write(_ entries: [(String, Data)], to target: URL) throws {
+    static func write(_ entries: [(String, Data)], to target: URL, usdAlignment: Bool = false) throws {
         var file = Data()
         var central = Data()
         for (name, bytes) in entries {
@@ -250,7 +250,16 @@ enum StoredZIP {
             file.le(UInt32(0x04034b50)); file.le(UInt16(20))
             file.le(utf8); file.le(UInt16(0)); file.le(UInt16(0)); file.le(date)
             file.le(crc); file.le(size); file.le(size)
-            file.le(count); file.le(UInt16(0)); file.append(nameBytes); file.append(bytes)
+            let headerEnd = file.count + 4 + nameBytes.count
+            let needed = (64 - headerEnd % 64) % 64
+            let padding = !usdAlignment || needed == 0 ? 0 : (needed < 4 ? needed + 64 : needed)
+            file.le(count); file.le(UInt16(padding)); file.append(nameBytes)
+            if padding > 0 {
+                file.le(UInt16(0x1986))
+                file.le(UInt16(padding - 4))
+                file.append(Data(count: padding - 4))
+            }
+            file.append(bytes)
 
             central.le(UInt32(0x02014b50)); central.le(UInt16(20)); central.le(UInt16(20))
             central.le(utf8); central.le(UInt16(0)); central.le(UInt16(0)); central.le(date)
@@ -282,5 +291,56 @@ private extension Data {
     mutating func le<T: FixedWidthInteger>(_ value: T) {
         var little = value.littleEndian
         Swift.withUnsafeBytes(of: &little) { append(contentsOf: $0) }
+    }
+}
+
+// Wavefront OBJ has no declared units. The resulting mesh uses Y up and keeps the source coordinates.
+enum SurveyOBJPackage {
+    static func layer(_ source: String) -> Data? {
+        var points: [String] = []
+        var counts: [Int] = []
+        var indices: [Int] = []
+        for line in source.split(whereSeparator: \.isNewline) {
+            let code = line.prefix { $0 != "#" }
+            let fields = code.split(whereSeparator: \.isWhitespace)
+            guard let keyword = fields.first else { continue }
+            switch keyword {
+            case "v":
+                let point = fields.dropFirst().prefix(3).compactMap { Float($0) }
+                guard point.count == 3, point.allSatisfy(\.isFinite) else { return nil }
+                points.append("(" + point.map { String($0) }.joined(separator: ", ") + ")")
+            case "f":
+                let face = fields.dropFirst().compactMap { token -> Int? in
+                    guard let raw = token.split(separator: "/", omittingEmptySubsequences: false).first,
+                          let index = Int(raw), index != 0, index > -Int.max else { return nil }
+                    let resolved = index > 0 ? index - 1 : points.count + index
+                    return resolved >= 0 ? resolved : nil
+                }
+                guard face.count >= 3, face.count == fields.count - 1 else { return nil }
+                counts.append(face.count)
+                indices.append(contentsOf: face)
+            default:
+                continue
+            }
+        }
+        guard !counts.isEmpty, indices.allSatisfy({ $0 < points.count }) else { return nil }
+        return Data("""
+            #usda 1.0
+            (
+                defaultPrim = "Furniture"
+                metersPerUnit = 1
+                upAxis = "Y"
+            )
+            def Xform "Furniture" {
+                def Mesh "Geometry" {
+                    point3f[] points = [\(points.joined(separator: ", "))]
+                    int[] faceVertexCounts = [\(counts.map { String($0) }.joined(separator: ", "))]
+                    int[] faceVertexIndices = [\(indices.map { String($0) }.joined(separator: ", "))]
+                    uniform token subdivisionScheme = "none"
+                    color3f[] primvars:displayColor = [(0.65, 0.65, 0.65)]
+                }
+            }
+
+            """.utf8)
     }
 }

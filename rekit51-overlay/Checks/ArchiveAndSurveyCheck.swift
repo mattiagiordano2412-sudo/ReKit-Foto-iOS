@@ -5,6 +5,18 @@ import Foundation
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
+        let obj = "v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 1\nf 1/1 2/1 -2/1 -1/1\n"
+        guard let layer = SurveyOBJPackage.layer(obj) else { fatalError("OBJ conversion failed") }
+        precondition(SurveyOBJPackage.layer(obj + "f 1 2 7") == nil)
+        precondition(String(decoding: layer, as: UTF8.self).contains("faceVertexIndices = [0, 1, 2, 3]"))
+        let usd = root.appendingPathComponent("Furniture.usdz")
+        try StoredZIP.write([("Furniture.usda", layer)], to: usd, usdAlignment: true)
+        let package = try Data(contentsOf: usd)
+        let payloadOffset = 30 + Int(package[26]) + 256 * Int(package[27])
+            + Int(package[28]) + 256 * Int(package[29])
+        precondition(payloadOffset.isMultiple(of: 64))
+        let unpackedLayer = try unzip(usd, "Furniture.usda")
+        precondition(unpackedLayer == layer)
         let catalog = root.appendingPathComponent("catalogue.json")
         try Data("""
           {"version":1,"projectId":"rekit-qa","projectName":"Cantiere","rooms":[],"works":[]}
