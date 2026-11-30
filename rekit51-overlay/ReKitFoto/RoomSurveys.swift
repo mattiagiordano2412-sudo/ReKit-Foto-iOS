@@ -1405,7 +1405,6 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private let soffitOverlay = CAShapeLayer()
     private let soffitHatch = CAShapeLayer()
     private let soffitHatchMask = CAShapeLayer()
-    private let liveRoom = LiveRoomPreview(frame: .zero)
     private var captureControls: UIStackView?
     private var liveSoffits = SurveyLiveSoffits.Result.empty
     private let recordingFolder = FileManager.default.temporaryDirectory
@@ -1507,8 +1506,9 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                     self.worldSession.run(self.meshConfiguration())
                     let capture = RoomCaptureView(frame: self.view.bounds, arSession: self.worldSession)
                     capture.delegate = self
+                    capture.isModelEnabled = true
                     self.lidar = capture
-                    self.addCamera(capture)
+                    self.addCamera(capture, aboveControls: true)
                     self.soffitOverlay.fillColor = UIColor.clear.cgColor
                     self.soffitOverlay.strokeColor = UIColor.systemOrange.cgColor
                     self.soffitOverlay.lineWidth = 3
@@ -1524,7 +1524,6 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                     self.soffitHatch.mask = self.soffitHatchMask
                     capture.layer.addSublayer(self.soffitHatch)
                     capture.layer.addSublayer(self.soffitOverlay)
-                    self.installLiveRoom()
                     self.view.layoutIfNeeded()
                     self.refreshCaptureButton()
                     self.beginLiDARWhenReady()
@@ -1539,41 +1538,31 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         }
     }
 
-    private func addCamera(_ camera: UIView) {
+    private func addCamera(_ camera: UIView, aboveControls: Bool = false) {
         camera.translatesAutoresizingMaskIntoConstraints = false
         view.insertSubview(camera, at: 0)
+        let bottom = aboveControls ? (captureControls?.topAnchor ?? view.bottomAnchor) : view.bottomAnchor
         NSLayoutConstraint.activate([camera.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             camera.trailingAnchor.constraint(equalTo: view.trailingAnchor), camera.topAnchor.constraint(equalTo: view.topAnchor),
-            camera.bottomAnchor.constraint(equalTo: view.bottomAnchor)])
-    }
-
-    private func installLiveRoom() {
-        guard let captureControls else { return }
-        liveRoom.translatesAutoresizingMaskIntoConstraints = false
-        view.insertSubview(liveRoom, belowSubview: captureControls)
-        let height = liveRoom.heightAnchor.constraint(equalTo: view.safeAreaLayoutGuide.heightAnchor, multiplier: 0.30)
-        height.priority = .defaultHigh
-        let width = liveRoom.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.72)
-        width.priority = .defaultHigh
-        NSLayoutConstraint.activate([
-            liveRoom.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
-            liveRoom.bottomAnchor.constraint(equalTo: captureControls.topAnchor, constant: -10),
-            liveRoom.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            width, liveRoom.widthAnchor.constraint(lessThanOrEqualToConstant: 380), height
-        ])
+            camera.bottomAnchor.constraint(equalTo: bottom)])
     }
 
     private func controls(text: String, actions: [(String, () -> Void)]) {
         let stack = UIStackView()
         stack.axis = .vertical
-        stack.spacing = 5
+        let automatic = guided == nil && !useGuided && Self.canScanAutomatically
+        stack.spacing = automatic ? 2 : 5
         stack.isLayoutMarginsRelativeArrangement = true
-        stack.layoutMargins = UIEdgeInsets(top: 12, left: 15, bottom: 12, right: 15)
+        stack.layoutMargins = UIEdgeInsets(top: automatic ? 6 : 12, left: 15, bottom: automatic ? 3 : 12, right: 15)
         stack.backgroundColor = UIColor.black.withAlphaComponent(0.78)
         stack.translatesAutoresizingMaskIntoConstraints = false
         prompt.text = text
         prompt.textColor = .white
-        prompt.numberOfLines = 0
+        prompt.font = .preferredFont(forTextStyle: .subheadline)
+        prompt.numberOfLines = automatic ? 3 : 0
+        if automatic {
+            prompt.heightAnchor.constraint(equalToConstant: ceil(prompt.font.lineHeight * 3)).isActive = true
+        }
         stack.addArrangedSubview(prompt)
         if (!useGuided && Self.canScanAutomatically) || guided != nil {
             let button = UIButton(type: .system)
@@ -1617,8 +1606,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         let closing: [ (String, () -> Void) ] = [
             ("Verifica pianta del piano", { [weak self] in self?.finishFloor() }),
             ("Rimuovi ultimo locale", { [weak self] in self?.removeLastRoom() })]
-        if (!useGuided && Self.canScanAutomatically) || guided != nil { addRow(closing) }
-        stack.addArrangedSubview(makeButton("Esci") { [weak self] in self?.stop(); self?.cancelled() })
+        let exit: (String, () -> Void) = ("Esci", { [weak self] in self?.stop(); self?.cancelled() })
+        if automatic { addRow(closing + [exit]) }
+        else {
+            if guided != nil { addRow(closing) }
+            stack.addArrangedSubview(makeButton(exit.0, exit.1))
+        }
         recordingIndicator.text = "  ● REC  "
         recordingIndicator.font = .monospacedDigitSystemFont(ofSize: 16, weight: .bold)
         recordingIndicator.textColor = .white
@@ -1660,7 +1653,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private func meshConfiguration() -> ARWorldTrackingConfiguration {
         let configuration = ARWorldTrackingConfiguration()
         selectLens(configuration)
-        configuration.planeDetection = [.horizontal]
+        configuration.planeDetection = [.horizontal, .vertical]
         if ARWorldTrackingConfiguration.supportsSceneReconstruction(.meshWithClassification) {
             configuration.sceneReconstruction = .meshWithClassification
         } else if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
@@ -1725,7 +1718,6 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         textureFrames.removeAll(keepingCapacity: true)
         meshAnchors.removeAll(keepingCapacity: true)
         liveSoffits = .empty
-        liveRoom.begin()
         textureTimestamp = -.infinity
         samplesSeen = 0
         lastProgressUpdate = -.infinity
@@ -1801,10 +1793,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         meshAnchors = captured
         let planes = frame.anchors.compactMap { $0 as? ARPlaneAnchor }
         if #available(iOS 17.0, *) {
-            let snapshot = SurveyMeshCapture.liveSnapshot(anchors: captured, planes: planes,
+            liveSoffits = SurveyMeshCapture.liveSoffits(anchors: captured, planes: planes,
                 cameraHeight: frame.camera.transform.columns.3.y, previousCeiling: liveSoffits.ceiling)
-            liveSoffits = snapshot.soffits
-            if active { liveRoom.update(snapshot.meshes, soffits: snapshot.soffits.edges) }
         }
     }
 
@@ -1876,7 +1866,6 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         recordingIndicator.isHidden = true
         soffitOverlay.path = nil
         soffitHatchMask.path = nil
-        liveRoom.end()
         videoTimer?.invalidate()
         videoTimer = nil
     }
@@ -2493,172 +2482,6 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         func cross(_ a: SIMD2<Double>, _ b: SIMD2<Double>) -> Double { a.x*b.y - a.y*b.x }
     }
 }
-private final class LiveRoomPreview: UIView {
-    struct Mesh {
-        let id: UUID
-        let surfaces: [SCNVector3]
-        let furniture: [SCNVector3]
-    }
-
-    private let sceneView = SCNView()
-    private let camera = SCNNode()
-    private let target = SCNNode()
-    private let caption = UILabel()
-    private let profile = SCNNode()
-    private var patches: [UUID: SCNNode] = [:]
-    private var framed = false
-    private let surfaceMaterial = LiveRoomPreview.material(UIColor(red: 0.34, green: 0.71, blue: 0.84, alpha: 0.78))
-    private let furnitureMaterial = LiveRoomPreview.material(UIColor(red: 0.76, green: 0.83, blue: 0.91, alpha: 1))
-    private let profileMaterial = LiveRoomPreview.material(.systemOrange, lit: false)
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        isHidden = true
-        clipsToBounds = true
-        layer.cornerRadius = 12
-        layer.borderWidth = 1
-        layer.borderColor = UIColor.white.withAlphaComponent(0.35).cgColor
-        backgroundColor = UIColor(red: 0.08, green: 0.14, blue: 0.20, alpha: 1)
-        isAccessibilityElement = true
-        accessibilityLabel = "Modello 3D della stanza in diretta"
-        isUserInteractionEnabled = false
-
-        let scene = SCNScene()
-        sceneView.scene = scene
-        sceneView.backgroundColor = .clear
-        sceneView.autoenablesDefaultLighting = true
-        sceneView.preferredFramesPerSecond = 24
-        camera.camera = SCNCamera()
-        camera.camera?.usesOrthographicProjection = true
-        camera.camera?.zFar = 100
-        let look = SCNLookAtConstraint(target: target)
-        look.isGimbalLockEnabled = true
-        camera.constraints = [look]
-        for node in [camera, target, profile] { scene.rootNode.addChildNode(node) }
-        sceneView.pointOfView = camera
-        sceneView.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(sceneView)
-
-        caption.text = "Modello 3D in diretta"
-        caption.textColor = .white
-        caption.font = .preferredFont(forTextStyle: .caption2)
-        caption.textAlignment = .center
-        caption.adjustsFontSizeToFitWidth = true
-        caption.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(caption)
-        NSLayoutConstraint.activate([
-            caption.topAnchor.constraint(equalTo: topAnchor, constant: 7),
-            caption.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
-            caption.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            sceneView.topAnchor.constraint(equalTo: caption.bottomAnchor, constant: 2),
-            sceneView.leadingAnchor.constraint(equalTo: leadingAnchor),
-            sceneView.trailingAnchor.constraint(equalTo: trailingAnchor),
-            sceneView.bottomAnchor.constraint(equalTo: bottomAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    func begin() {
-        for patch in patches.values { patch.removeFromParentNode() }
-        patches.removeAll(keepingCapacity: true)
-        profile.geometry = nil
-        framed = false
-        accessibilityValue = "In attesa delle superfici"
-        isHidden = false
-        sceneView.isPlaying = true
-    }
-
-    func end() {
-        sceneView.isPlaying = false
-        isHidden = true
-    }
-
-    func update(_ meshes: [Mesh], soffits: [SurveyLiveSoffits.Edge]) {
-        guard let root = sceneView.scene?.rootNode else { return }
-        let ids = Set(meshes.map(\.id))
-        for id in Array(patches.keys) where !ids.contains(id) {
-            patches.removeValue(forKey: id)?.removeFromParentNode()
-        }
-
-        var low = SIMD3<Float>(repeating: .infinity), high = SIMD3<Float>(repeating: -.infinity)
-        for mesh in meshes {
-            let patch: SCNNode
-            let isNew = patches[mesh.id] == nil
-            if let existing = patches[mesh.id] { patch = existing }
-            else {
-                patch = SCNNode()
-                patch.addChildNode(SCNNode())
-                patch.addChildNode(SCNNode())
-                root.addChildNode(patch)
-                patches[mesh.id] = patch
-            }
-            patch.childNodes[0].geometry = Self.geometry(mesh.surfaces, primitive: .triangles, material: surfaceMaterial)
-            patch.childNodes[1].geometry = Self.geometry(mesh.furniture, primitive: .triangles, material: furnitureMaterial)
-            if isNew {
-                patch.opacity = 0
-                patch.runAction(.fadeIn(duration: 0.45))
-            }
-            for vertices in [mesh.surfaces, mesh.furniture] {
-                for vertex in vertices {
-                    let position = SIMD3(vertex.x, vertex.y, vertex.z)
-                    low = simd_min(low, position)
-                    high = simd_max(high, position)
-                }
-            }
-        }
-
-        let lines = soffits.flatMap { [SCNVector3($0.start.x, $0.start.y, $0.start.z),
-                                      SCNVector3($0.end.x, $0.end.y, $0.end.z)] }
-        profile.geometry = Self.geometry(lines, primitive: .line, material: profileMaterial)
-        guard low.x.isFinite, high.x.isFinite else { return }
-        let center = (low + high) / 2
-        let diameter = max(1.3, simd_length(high - low))
-        let eye = center + SIMD3<Float>(0.9, 1.2, 1.05) * diameter
-        SCNTransaction.begin()
-        SCNTransaction.animationDuration = framed ? 0.46 : 0
-        target.simdPosition = center
-        camera.simdPosition = eye
-        camera.camera?.orthographicScale = Double(diameter) * 1.16
-        SCNTransaction.commit()
-        framed = true
-        accessibilityValue = "Superfici rilevate"
-    }
-
-    private static func geometry(_ vertices: [SCNVector3], primitive: SCNGeometryPrimitiveType,
-                                 material: SCNMaterial) -> SCNGeometry? {
-        guard !vertices.isEmpty else { return nil }
-        let indices = vertices.indices.map { UInt32($0) }
-        let data = indices.withUnsafeBufferPointer { Data(buffer: $0) }
-        let element = SCNGeometryElement(data: data, primitiveType: primitive,
-            primitiveCount: vertices.count / (primitive == .triangles ? 3 : 2), bytesPerIndex: MemoryLayout<UInt32>.size)
-        var sources = [SCNGeometrySource(vertices: vertices)]
-        if primitive == .triangles {
-            var normals: [SCNVector3] = []
-            normals.reserveCapacity(vertices.count)
-            func point(_ v: SCNVector3) -> SIMD3<Float> { SIMD3(v.x, v.y, v.z) }
-            for i in stride(from: 0, to: vertices.count, by: 3) {
-                let a = point(vertices[i]), b = point(vertices[i + 1]), c = point(vertices[i + 2])
-                let direction = simd_normalize(simd_cross(b - a, c - a))
-                let normal = SCNVector3(direction.x, direction.y, direction.z)
-                normals.append(contentsOf: [normal, normal, normal])
-            }
-            sources.append(SCNGeometrySource(normals: normals))
-        }
-        let geometry = SCNGeometry(sources: sources, elements: [element])
-        geometry.materials = [material]
-        return geometry
-    }
-
-    private static func material(_ color: UIColor, lit: Bool = true) -> SCNMaterial {
-        let material = SCNMaterial()
-        material.diffuse.contents = color
-        material.lightingModel = lit ? .lambert : .constant
-        material.isDoubleSided = true
-        return material
-    }
-}
-
 private final class LiveSurveyMap: UIView {
     var points: [SurveyPoint] = []
     var rooms: [[SurveyWall]] = []
@@ -2965,26 +2788,20 @@ private enum SurveyMeshCapture {
         return SIMD3(point.x, point.y, point.z)
     }
 
-    static func liveSnapshot(anchors: [ARMeshAnchor], planes: [ARPlaneAnchor], cameraHeight: Float,
-                             previousCeiling: Float?) -> (soffits: SurveyLiveSoffits.Result, meshes: [LiveRoomPreview.Mesh]) {
-        struct Triangle {
-            let a: SIMD3<Float>
-            let b: SIMD3<Float>
-            let c: SIMD3<Float>
-            let kind: ARMeshClassification
-            let flat: Bool
-            var center: SIMD3<Float> { (a + b + c) / 3 }
-        }
-
+    static func liveSoffits(anchors: [ARMeshAnchor], planes: [ARPlaneAnchor], cameraHeight: Float,
+                            previousCeiling: Float?) -> SurveyLiveSoffits.Result {
         let floors = planes.filter { $0.classification == .floor }.map { $0.transform.columns.3.y }.sorted()
         let minimum = floors.isEmpty ? cameraHeight + 0.18 : floors[floors.count / 2] + 1.75
+        let wall = planes.filter { $0.alignment == .vertical && $0.classification == .wall }
+            .max { $0.planeExtent.width * $0.planeExtent.height < $1.planeExtent.width * $1.planeExtent.height }
+        let axis = wall?.transform.columns.0
+        let angle = axis.map { atan2($0.z, $0.x) } ?? 0
         let ceilings = planes.filter { $0.classification == .ceiling }
             .map { $0.transform.columns.3.y }.filter { $0 > minimum && $0 < minimum + 5 }
         let ceiling = [ceilings.max(), previousCeiling].compactMap { $0 }.max()
         var samples: [SurveyLiveSoffits.Sample] = []
         var risers: [SurveyLiveSoffits.Riser] = []
-        var patches: [(UUID, [Triangle])] = []
-        let faceLimit = 12_000
+        let faceLimit = 24_000
         let totalFaces = anchors.reduce(0) { $0 + $1.geometry.faces.count }
         let step = max(1, (totalFaces + faceLimit - 1) / faceLimit)
         for (index, anchor) in anchors.enumerated() {
@@ -3001,40 +2818,24 @@ private enum SurveyMeshCapture {
                     : Int(ptr.loadUnaligned(as: UInt32.self))
                 return vector(at: id, in: mesh.vertices, transform: anchor.transform, w: 1)
             }
-            var triangles: [Triangle] = []
             for face in stride(from: start, to: faces.count, by: step) {
                 guard let a = vertex(face * 3), let b = vertex(face * 3 + 1), let c = vertex(face * 3 + 2) else { continue }
                 let cross = simd_cross(b - a, c - a), length = simd_length(cross)
                 guard length > 0.00001 else { continue }
                 let kind = classification(of: face, in: mesh)
                 let flat = abs(cross.y) >= length * 0.94
-                let triangle = Triangle(a: a, b: b, c: c, kind: kind, flat: flat)
-                triangles.append(triangle)
-                let center = triangle.center
+                let center = (a + b + c) / 3
                 if center.y >= minimum && (kind == .none || kind == .ceiling || kind == .wall) {
                     if flat {
                         samples.append(.init(point: center, area: length * 0.5 * Float(step)))
                     } else if abs(cross.y) < length * 0.42 {
-                        risers.append(.init(center: center, bottom: min(a.y, b.y, c.y), top: max(a.y, b.y, c.y)))
+                        risers.append(.init(center: center, bottom: min(a.y, b.y, c.y), top: max(a.y, b.y, c.y),
+                                            normal: cross / length))
                     }
                 }
             }
-            if !triangles.isEmpty { patches.append((anchor.identifier, triangles)) }
         }
-        let soffits = SurveyLiveSoffits.detect(samples, risers: risers, minimumHeight: minimum, ceiling: ceiling)
-        let meshes = patches.compactMap { id, triangles -> LiveRoomPreview.Mesh? in
-            var surfaces: [SCNVector3] = [], furniture: [SCNVector3] = []
-            for triangle in triangles {
-                // Leave the ceiling open to keep the captured interior visible from above.
-                if triangle.kind == .ceiling || (triangle.flat && triangle.center.y >= minimum) { continue }
-                let vertices = [triangle.a, triangle.b, triangle.c].map { SCNVector3($0.x, $0.y, $0.z) }
-                if triangle.kind == .seat || triangle.kind == .table { furniture.append(contentsOf: vertices) }
-                else { surfaces.append(contentsOf: vertices) }
-            }
-            guard !surfaces.isEmpty || !furniture.isEmpty else { return nil }
-            return LiveRoomPreview.Mesh(id: id, surfaces: surfaces, furniture: furniture)
-        }
-        return (soffits, meshes)
+        return SurveyLiveSoffits.detect(samples, risers: risers, minimumHeight: minimum, ceiling: ceiling, angle: angle)
     }
 
     static func recoverOpenings(from mesh: SurveyMesh, into draft: inout SurveyDraft, room: CapturedRoom) {

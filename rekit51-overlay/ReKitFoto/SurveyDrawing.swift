@@ -558,6 +558,7 @@ enum SurveyLiveSoffits {
         let center: SIMD3<Float>
         let bottom: Float
         let top: Float
+        var normal: SIMD3<Float>? = nil
     }
 
     struct Edge {
@@ -572,10 +573,14 @@ enum SurveyLiveSoffits {
         let cells: [[SIMD3<Float>]]
         fileprivate let undersideLevels: [Cell: [Float]]
         fileprivate let riserFaces: [Cell: [RiserFace]]
-        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], undersideLevels: [:], riserFaces: [:])
+        fileprivate let angle: Float
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [],
+                                undersideLevels: [:], riserFaces: [:], angle: 0)
 
         func containsRiser(_ point: SIMD3<Float>, normal: SIMD3<Float>) -> Bool {
             guard abs(point.x) < 500, abs(point.z) < 500 else { return false }
+            let point = SurveyLiveSoffits.rotated(point, by: -angle)
+            let normal = SurveyLiveSoffits.rotated(normal, by: -angle)
             let key = SurveyLiveSoffits.cell(at: point)
             return riserFaces[key]?.contains(where: { face in
                 guard point.y >= face.low - 0.035, point.y <= face.high + 0.035 else { return false }
@@ -592,7 +597,7 @@ enum SurveyLiveSoffits {
 
         func containsUnderside(_ point: SIMD3<Float>) -> Bool {
             guard abs(point.x) < 500, abs(point.z) < 500 else { return false }
-            let key = SurveyLiveSoffits.cell(at: point)
+            let key = SurveyLiveSoffits.cell(at: SurveyLiveSoffits.rotated(point, by: -angle))
             return undersideLevels[key]?.contains(where: { abs($0 - point.y) < 0.075 }) == true
         }
     }
@@ -615,9 +620,15 @@ enum SurveyLiveSoffits {
         Cell(x: Int(floor(p.x / horizontalStep)), z: Int(floor(p.z / horizontalStep)))
     }
 
-    static func detect(_ samples: [Sample], risers: [Riser] = [], minimumHeight: Float, ceiling: Float?) -> Result {
+    private static func rotated(_ p: SIMD3<Float>, by angle: Float) -> SIMD3<Float> {
+        let c = cos(angle), s = sin(angle)
+        return SIMD3(p.x * c - p.z * s, p.y, p.x * s + p.z * c)
+    }
+
+    static func detect(_ samples: [Sample], risers: [Riser] = [], minimumHeight: Float, ceiling: Float?,
+                       angle: Float = 0) -> Result {
         let verticalStep: Float = 0.065
-        let candidates = samples.filter {
+        let candidates = samples.map { Sample(point: rotated($0.point, by: -angle), area: $0.area) }.filter {
             let p = $0.point
             return p.x.isFinite && p.y.isFinite && p.z.isFinite && abs(p.x) < 500 && abs(p.y) < 500 && abs(p.z) < 500
                 && p.y >= minimumHeight && p.y < minimumHeight + 5 && $0.area.isFinite && $0.area > 0
@@ -630,7 +641,10 @@ enum SurveyLiveSoffits {
         let measured = supported.max().map { Float($0) * verticalStep }
         let top = [ceiling, measured].compactMap { $0 }.filter(\.isFinite).max()
         let horizontal = Dictionary(grouping: candidates, by: { cell(at: $0.point) })
-        let vertical = Dictionary(grouping: risers.filter {
+        let vertical = Dictionary(grouping: risers.map {
+            Riser(center: rotated($0.center, by: -angle), bottom: $0.bottom, top: $0.top,
+                  normal: $0.normal.map { rotated($0, by: -angle) })
+        }.filter {
             $0.center.x.isFinite && $0.center.z.isFinite && abs($0.center.x) < 500 && abs($0.center.z) < 500
         }, by: { cell(at: $0.center) })
         var edges: [Edge] = []
@@ -675,9 +689,12 @@ enum SurveyLiveSoffits {
                         guard upper.count >= 2, upper.reduce(Float.zero, { $0 + $1.area }) >= 0.045 else { continue }
                         let upperY = upper.map { $0.point.y }.sorted()[upper.count / 2]
                         let risers = (vertical[cell] ?? []) + (vertical[outside] ?? [])
-                        let observed = risers.filter {
-                            $0.bottom <= y + 0.09 && $0.bottom >= y - 0.14
-                                && $0.top >= y + 0.035 && $0.top <= upperY + 0.12
+                        let observed = risers.filter { riser in
+                            let normalMatch = riser.normal.map {
+                                abs($0.x * Float(side.0) + $0.z * Float(side.1)) >= 0.63
+                            } ?? true
+                            return normalMatch && riser.bottom <= y + 0.09 && riser.bottom >= y - 0.14
+                                && riser.top >= y + 0.035 && riser.top <= upperY + 0.12
                         }
                         guard let lowest = observed.map(\.bottom).min(), let highest = observed.map(\.top).max() else { continue }
                         let low = max(y - 0.04, lowest)
@@ -720,8 +737,10 @@ enum SurveyLiveSoffits {
                 }
             }
         }
-        return .init(ceiling: top, profiles: profiles, edges: edges, cells: faces,
-                     undersideLevels: undersideLevels, riserFaces: riserFaces)
+        return .init(ceiling: top, profiles: profiles,
+                     edges: edges.map { Edge(start: rotated($0.start, by: angle), end: rotated($0.end, by: angle)) },
+                     cells: faces.map { $0.map { rotated($0, by: angle) } },
+                     undersideLevels: undersideLevels, riserFaces: riserFaces, angle: angle)
     }
 }
 
@@ -1020,6 +1039,7 @@ struct SurveyRecord: Codable, Identifiable {
             ceiling.sort()
             let top = ceiling.isEmpty ? (indices.compactMap(wallHeight).max() ?? 2.7) : ceiling[ceiling.count / 2]
             var cells: [Cell: [Double]] = [:]
+            var sideTops: [Cell: [Double]] = [:]
             for part in parts where part.surface == .soffit && part.valid {
                 let vertices = SurveyMesh.Part.floats(part.vertices)
                 let ids = part.indexValues()
@@ -1027,15 +1047,31 @@ struct SurveyRecord: Codable, Identifiable {
                     let a = Int(ids[i]) * 3, b = Int(ids[i + 1]) * 3, d = Int(ids[i + 2]) * 3
                     guard max(a, max(b, d)) + 2 < vertices.count else { continue }
                     let levels = [vertices[a + 1], vertices[b + 1], vertices[d + 1]]
-                    guard levels.allSatisfy(\.isFinite), (levels.max() ?? 0) - (levels.min() ?? 0) < 0.04 else { continue }
+                    guard levels.allSatisfy(\.isFinite), let lo = levels.min(), let hi = levels.max() else { continue }
                     let y = Double(levels.reduce(0, +) / 3)
-                    guard y >= 1.8, y < top - 0.08 else { continue }
+                    guard y >= 1.75, y < top + 0.12 else { continue }
                     let x = Double((vertices[a] + vertices[b] + vertices[d]) / 3) - axis.x1
                     let z = Double((vertices[a + 2] + vertices[b + 2] + vertices[d + 2]) / 3) - axis.z1
                     guard x.isFinite, z.isFinite, abs(x) < 1000, abs(z) < 1000 else { continue }
                     let key = Cell(u: Int(floor((x * c + z * s) / grid + 0.00001)), v: Int(floor((-x * s + z * c) / grid + 0.00001)),
                                    level: Int((y / 0.12).rounded()))
-                    cells[key, default: []].append(y)
+                    if hi - lo >= 0.04 {
+                        let side = Cell(u: key.u, v: key.v, level: 0)
+                        sideTops[side, default: []].append(Double(hi))
+                    } else if y < top - 0.04 {
+                        cells[key, default: []].append(y)
+                    }
+                }
+            }
+            // Close one missed cell only when scans agree on both sides at the same height.
+            let sampledCells = cells
+            for (cell, first) in sampledCells {
+                for (du, dv) in [(1, 0), (0, 1)] {
+                    let middle = Cell(u: cell.u + du, v: cell.v + dv, level: cell.level)
+                    let far = Cell(u: cell.u + du * 2, v: cell.v + dv * 2, level: cell.level)
+                    guard cells[middle] == nil, let last = sampledCells[far], let a = first.first, let b = last.first,
+                          abs(a - b) < 0.045 else { continue }
+                    cells[middle] = [(a + b) / 2]
                 }
             }
             var remaining = Set(cells.keys)
@@ -1056,11 +1092,20 @@ struct SurveyRecord: Codable, Identifiable {
                 let us = queue.map(\.u), vs = queue.map(\.v)
                 let occupied = Set(queue.map { Cell(u: $0.u, v: $0.v, level: 0) })
                 guard occupied.count >= 2, let u0 = us.min(), let u1 = us.max(), let v0 = vs.min(), let v1 = vs.max() else { continue }
-                let heights = queue.flatMap { cells[$0] ?? [] }.sorted()
-                guard !heights.isEmpty else { continue }
+                let heights = queue.flatMap { sampledCells[$0] ?? [] }.sorted()
+                guard heights.count >= 3 else { continue }
                 let u = Double(u0 + u1 + 1) * grid / 2, v = Double(v0 + v1 + 1) * grid / 2
                 let id = "\(roomIndex):\(first.level):\(first.u):\(first.v)"
                 let measured = heights[heights.count / 2]
+                let recordedTops = occupied.flatMap { tile in
+                    (-1...1).flatMap { du in
+                        (-1...1).flatMap { dv in
+                            sideTops[Cell(u: tile.u + du, v: tile.v + dv, level: 0)] ?? []
+                        }
+                    }
+                }.filter { $0 >= measured + 0.04 && $0 <= top + 0.14 }.sorted()
+                let volumeTop = recordedTops.isEmpty ? top
+                    : max(measured + 0.04, min(top, recordedTops[(recordedTops.count - 1) * 9 / 10]))
                 let bottom = soffitHeights?[id] ?? measured
                 func center(_ left: Int, _ right: Int, _ start: Int, _ end: Int) -> SurveyPoint {
                     let u = Double(left + right + 1) * grid / 2
@@ -1069,7 +1114,14 @@ struct SurveyRecord: Codable, Identifiable {
                 }
                 var pieces: [SurveySoffit.FootprintPiece] = []
                 var available = occupied
-                let orderedCells = occupied.sorted { ($0.v, $0.u) < ($1.v, $1.u) }
+                let widthInCells = u1 - u0 + 1, depthInCells = v1 - v0 + 1
+                let narrow = min(widthInCells, depthInCells) <= 3
+                if narrow && Double(occupied.count) >= Double(widthInCells * depthInCells) * 0.78 {
+                    for u in u0...u1 {
+                        for v in v0...v1 { available.insert(Cell(u: u, v: v, level: 0)) }
+                    }
+                }
+                let orderedCells = available.sorted { ($0.v, $0.u) < ($1.v, $1.u) }
                 for cell in orderedCells where available.contains(cell) {
                     let x0 = cell.u, z0 = cell.v
                     var x1 = x0, z1 = z0
@@ -1084,7 +1136,7 @@ struct SurveyRecord: Codable, Identifiable {
                 volumes.append(.init(id: id, room: roomIndex,
                     center: .init(x: axis.x1 + u * c - v * s, z: axis.z1 + u * s + v * c),
                     width: Double(u1 - u0 + 1) * grid, depth: Double(v1 - v0 + 1) * grid,
-                    angle: angle, top: top, bottom: min(top - 0.03, max(0, bottom)), pieces: pieces))
+                    angle: angle, top: volumeTop, bottom: min(volumeTop - 0.03, max(0, bottom)), pieces: pieces))
             }
             return volumes
         }

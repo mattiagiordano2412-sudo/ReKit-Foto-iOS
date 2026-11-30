@@ -663,22 +663,25 @@ struct SurveyDetail: View {
                                 Text("Modello tecnico").tag(false)
                             }.pickerStyle(.segmented).padding(.horizontal)
                         }
+                        let soffitVolumes = record.soffits(in: roomIndex)
                         if showLiDARMesh, !meshParts.isEmpty, let drawing {
-                            SurveyMeshView(parts: meshParts, walls: drawing.geometry.walls, volumes: record.soffits(in: roomIndex),
+                            SurveyMeshView(parts: meshParts, walls: drawing.geometry.walls, volumes: soffitVolumes,
                                            furnitureOpacity: showFurniture3D ? opacity3D : 0,
                                            showCeiling: showCeiling, showSoffits: showSoffits)
                                 .id(modelRevision)
                             if meshParts.contains(where: { $0.surface == .ceiling }) {
                                 Toggle("Mostra soffitto", isOn: $showCeiling).padding(.horizontal)
                             }
-                            if meshParts.contains(where: { $0.surface == .soffit }) {
-                                Toggle("Controsoffitti e velette", isOn: $showSoffits).padding(.horizontal)
-                            }
                         } else {
                             SurveyModelView(record: record, room: roomIndex, excluding: excluded,
                                             furnitureOpacity: showFurniture3D ? opacity3D : 0,
-                                            onOpeningPicked: saveEdits == nil ? nil : pick3DOpening)
+                                            onOpeningPicked: saveEdits == nil ? nil : pick3DOpening,
+                                            showSoffitVolumes: showSoffits)
                                 .id(modelRevision)
+                        }
+                        if !soffitVolumes.isEmpty || (showLiDARMesh && meshParts.contains { $0.surface == .soffit }) {
+                            Toggle("Controsoffitti", isOn: $showSoffits)
+                                .accessibilityIdentifier("surveySoffitLayer").padding(.horizontal)
                         }
                         let meshActive = showLiDARMesh && !meshParts.isEmpty
                         if meshActive ? meshParts.contains(where: { $0.surface == .furniture }) : !localFurniture.isEmpty {
@@ -2223,6 +2226,9 @@ private struct SurveyModelView: UIViewRepresentable {
     var selectedFurniture: UUID?
     var furniturePicked: ((UUID?) -> Void)?
     var revision = 0
+    var showSoffitVolumes = true
+
+    private static let soffitLayerName = "Controsoffitti"
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -2278,6 +2284,7 @@ private struct SurveyModelView: UIViewRepresentable {
             scene.rootNode.addChildNode(content)
             coordinator.highlighted = nil
         }
+        view.scene?.rootNode.childNode(withName: Self.soffitLayerName, recursively: true)?.isHidden = !showSoffitVolumes
         if let plan = view as? SurveyTopView { plan.showQuotes(showPlanDimensions) }
         if let furniture = view.scene?.rootNode.childNode(withName: "Arredi", recursively: true) {
             furniture.isHidden = furnitureOpacity <= 0
@@ -2428,13 +2435,17 @@ private struct SurveyModelView: UIViewRepresentable {
         furnishing.name = "Arredi"
         content.addChildNode(furnishing)
         let ceilingMaterial = SurveyMaterials.surface(UIColor(red: 0.91, green: 0.76, blue: 0.55, alpha: 1), roughness: 0.9)
+        let soffitLayer = SCNNode()
+        soffitLayer.name = Self.soffitLayerName
+        soffitLayer.isHidden = !showSoffitVolumes
+        content.addChildNode(soffitLayer)
         for volume in record.soffits(in: room) {
             let top = min(volume.top, coloredPlan ? sectionHeight ?? volume.top : volume.top)
             guard top > volume.bottom else { continue }
             for footprint in volume.footprints {
                 let node = SurveyMaterials.slab(footprint, bottom: volume.bottom, top: top, material: ceilingMaterial)
                 node.name = "Veletta o controsoffitto"
-                content.addChildNode(node)
+                soffitLayer.addChildNode(node)
             }
         }
         let plaster = SurveyMaterials.surface(UIColor(red: 0.88, green: 0.85, blue: 0.80, alpha: 1), roughness: 0.88)
