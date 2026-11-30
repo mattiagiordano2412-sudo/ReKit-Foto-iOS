@@ -109,6 +109,9 @@ import Foundation
                                            minimumHeight: 1.75, ceiling: nil)
         precondition(live.profiles == 1 && live.cells.contains { Set($0.map { $0.y }).count == 2 })
         precondition(live.containsUnderside(SIMD3(0.25, 2.47, 1.35)))
+        precondition(live.containsRiser(SIMD3(0.25, 2.56, 1.29), normal: SIMD3(0, 0, 1)))
+        precondition(!live.containsRiser(SIMD3(0.25, 2.20, 1.29), normal: SIMD3(0, 0, 1)))
+        precondition(!live.containsRiser(SIMD3(0.25, 2.56, 1.29), normal: SIMD3(1, 0, 0)))
         precondition(!live.containsUnderside(SIMD3(0.25, 2.80, 1.18)))
         precondition(SurveyLiveSoffits.detect(highMesh + loweredMesh, minimumHeight: 1.75, ceiling: 3.4).edges.isEmpty)
         let distantCeiling = highMesh.map { sample in

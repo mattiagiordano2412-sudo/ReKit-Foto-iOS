@@ -571,13 +571,37 @@ enum SurveyLiveSoffits {
         let edges: [Edge]
         let cells: [[SIMD3<Float>]]
         fileprivate let undersideLevels: [Cell: [Float]]
-        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], undersideLevels: [:])
+        fileprivate let riserFaces: [Cell: [RiserFace]]
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], undersideLevels: [:], riserFaces: [:])
+
+        func containsRiser(_ point: SIMD3<Float>, normal: SIMD3<Float>) -> Bool {
+            guard abs(point.x) < 500, abs(point.z) < 500 else { return false }
+            let key = SurveyLiveSoffits.cell(at: point)
+            return riserFaces[key]?.contains(where: { face in
+                guard point.y >= face.low - 0.035, point.y <= face.high + 0.035 else { return false }
+                let horizontal = face.b - face.a
+                let lengthSquared = horizontal.x * horizontal.x + horizontal.z * horizontal.z
+                guard lengthSquared > 0 else { return false }
+                let dot = abs(horizontal.z * normal.x - horizontal.x * normal.z) / sqrt(lengthSquared)
+                guard dot >= 0.64 else { return false }
+                let offset = point - face.a
+                let t = min(1, max(0, (offset.x * horizontal.x + offset.z * horizontal.z) / lengthSquared))
+                return hypot(offset.x - t * horizontal.x, offset.z - t * horizontal.z) <= 0.10
+            }) == true
+        }
 
         func containsUnderside(_ point: SIMD3<Float>) -> Bool {
             guard abs(point.x) < 500, abs(point.z) < 500 else { return false }
             let key = SurveyLiveSoffits.cell(at: point)
             return undersideLevels[key]?.contains(where: { abs($0 - point.y) < 0.075 }) == true
         }
+    }
+
+    fileprivate struct RiserFace {
+        let a: SIMD3<Float>
+        let b: SIMD3<Float>
+        let low: Float
+        let high: Float
     }
 
     fileprivate struct Cell: Hashable {
@@ -612,6 +636,7 @@ enum SurveyLiveSoffits {
         var edges: [Edge] = []
         var faces: [[SIMD3<Float>]] = []
         var undersideLevels: [Cell: [Float]] = [:]
+        var riserFaces: [Cell: [RiserFace]] = [:]
         var profiles = 0
         var remaining = candidates
 
@@ -639,7 +664,7 @@ enum SurveyLiveSoffits {
                 let area = points.reduce(Float.zero) { $0 + $1.area }
                 guard component.count >= 2, points.count >= 4, area >= 0.045 else { continue }
                 let y = points.reduce(Float.zero) { $0 + $1.point.y } / Float(points.count)
-                var confirmed: [Cell: [Int: Float]] = [:]
+                var confirmed: [Cell: [Int: ClosedRange<Float>]] = [:]
                 for cell in component {
                     for (index, side) in sides.enumerated() {
                         let outside = Cell(x: cell.x + side.0, z: cell.z + side.1)
@@ -650,11 +675,15 @@ enum SurveyLiveSoffits {
                         guard upper.count >= 2, upper.reduce(Float.zero, { $0 + $1.area }) >= 0.045 else { continue }
                         let upperY = upper.map { $0.point.y }.sorted()[upper.count / 2]
                         let risers = (vertical[cell] ?? []) + (vertical[outside] ?? [])
-                        guard risers.contains(where: {
+                        let observed = risers.filter {
                             $0.bottom <= y + 0.09 && $0.bottom >= y - 0.14
                                 && $0.top >= y + 0.035 && $0.top <= upperY + 0.12
-                        }) else { continue }
-                        confirmed[cell, default: [:]][index] = upperY
+                        }
+                        guard let lowest = observed.map(\.bottom).min(), let highest = observed.map(\.top).max() else { continue }
+                        let low = max(y - 0.04, lowest)
+                        let high = min(upperY, highest)
+                        guard high - low >= 0.03 else { continue }
+                        confirmed[cell, default: [:]][index] = low...high
                     }
                 }
                 guard confirmed.count >= 2 else { continue }
@@ -675,16 +704,24 @@ enum SurveyLiveSoffits {
                         guard !visible.contains(Cell(x: cell.x + side.0, z: cell.z + side.1)) else { continue }
                         let a = corners[index], b = corners[(index + 1) % 4]
                         edges.append(.init(start: a, end: b))
-                        if let high = confirmed[cell]?[index] {
-                            let upperA = SIMD3(a.x, high, a.z), upperB = SIMD3(b.x, high, b.z)
-                            faces.append([a, b, upperB, upperA])
+                        if let extent = confirmed[cell]?[index] {
+                            let lowerA = SIMD3(a.x, extent.lowerBound, a.z), lowerB = SIMD3(b.x, extent.lowerBound, b.z)
+                            let upperA = SIMD3(a.x, extent.upperBound, a.z), upperB = SIMD3(b.x, extent.upperBound, b.z)
+                            faces.append([lowerA, lowerB, upperB, upperA])
                             edges.append(.init(start: upperA, end: upperB))
+                            let face = RiserFace(a: a, b: b, low: extent.lowerBound, high: extent.upperBound)
+                            for dx in -1...1 {
+                                for dz in -1...1 {
+                                    riserFaces[Cell(x: cell.x + dx, z: cell.z + dz), default: []].append(face)
+                                }
+                            }
                         }
                     }
                 }
             }
         }
-        return .init(ceiling: top, profiles: profiles, edges: edges, cells: faces, undersideLevels: undersideLevels)
+        return .init(ceiling: top, profiles: profiles, edges: edges, cells: faces,
+                     undersideLevels: undersideLevels, riserFaces: riserFaces)
     }
 }
 

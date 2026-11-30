@@ -3106,9 +3106,10 @@ private enum SurveyMeshCapture {
 
     private static func group(_ classification: ARMeshClassification, point: SIMD3<Float>, normal: SIMD3<Float>,
                               region: SurveyMeshRegion, objects: [ObjectBounds], soffits: SurveyLiveSoffits.Result) -> Group {
-        if abs(normal.y) > 0.85, soffits.containsUnderside(point),
-           classification == .none || classification == .ceiling || classification == .wall {
-            return Group(surface: .soffit, objectID: nil)
+        if classification == .none || classification == .ceiling || classification == .wall {
+            let underside = abs(normal.y) > 0.85 && soffits.containsUnderside(point)
+            let riser = abs(normal.y) < 0.45 && soffits.containsRiser(point, normal: normal)
+            if underside || riser { return Group(surface: .soffit, objectID: nil) }
         }
         switch classification {
         case .ceiling: return Group(surface: .ceiling, objectID: nil)
