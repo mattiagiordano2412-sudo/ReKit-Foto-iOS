@@ -366,7 +366,7 @@ struct SurveyDetail: View {
     @State private var verticalSections = false
     @State private var showFurniture3D = true
     @State private var opacity3D = 1.0
-    @State private var showLiDARMesh = true
+    @State private var showLiDARMesh = false
     @State private var showCeiling = false
     @State private var showSoffits = true
     @State private var edit3DOpening: SurveyOpening?
@@ -1441,7 +1441,7 @@ struct SurveyElevationView: View {
         let room = record.rooms?.firstIndex { $0.wallStart <= wall && wall - $0.wallStart < $0.wallCount }
         let ux = (edge.x2 - edge.x1) / wallWidth, uz = (edge.z2 - edge.z1) / wallWidth
         return record.soffits(in: room).compactMap { volume in
-            let footprint = volume.footprint
+            let footprint = volume.footprints.flatMap { $0 }
             let lateral = footprint.map { -uz * ($0.x - edge.x1) + ux * ($0.z - edge.z1) }
             guard let near = lateral.min(), let far = lateral.max(), near < 0.65, far > -0.65 else { return nil }
             let runs = footprint.map { ux * ($0.x - edge.x1) + uz * ($0.z - edge.z1) }
@@ -1944,6 +1944,34 @@ struct SurveyVerticalSectionView: View {
         }
     }
 
+    private func spans(for volume: SurveySoffit, cut: Cut) -> [ClosedRange<Double>] {
+        var merged: [ClosedRange<Double>] = []
+        let ranges = volume.footprints.compactMap(cut.span).sorted { $0.lowerBound < $1.lowerBound }
+        for range in ranges {
+            if let last = merged.last, range.lowerBound <= last.upperBound + 0.001 {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    private var ceilingHeight: Double {
+        let parts = (record.meshes ?? []).filter { selectedRoom == nil || $0.roomIndex == selectedRoom }
+            .flatMap(\.parts).filter { $0.surface == .ceiling && $0.valid }
+        var heights: [Double] = []
+        for part in parts {
+            let vertices = SurveyMesh.Part.floats(part.vertices)
+            heights += stride(from: 1, to: vertices.count, by: 24).compactMap {
+                let value = Double(vertices[$0])
+                return (1.2...20).contains(value) ? value : nil
+            }
+        }
+        let sorted = heights.sorted()
+        return sorted.isEmpty ? (walls.compactMap { record.wallHeight($0) }.max() ?? 2.7) : sorted[sorted.count / 2]
+    }
+
     private var cut: Cut? {
         guard let index = walls.max(by: { record.walls[$0].length < record.walls[$1].length }) else { return nil }
         let axis = record.walls[index]
@@ -1973,7 +2001,7 @@ struct SurveyVerticalSectionView: View {
                     Text("Trasversale").tag(true)
                 }.pickerStyle(.segmented)
                 if let cut {
-                    let soffits = record.soffits(in: selectedRoom).filter { cut.span($0.footprint) != nil }
+                    let soffits = record.soffits(in: selectedRoom).filter { !spans(for: $0, cut: cut).isEmpty }
                     plan(cut).frame(height: 145).accessibilityLabel("Posizione della linea di taglio in pianta")
                     Slider(value: $position, in: 0.01...0.99) { Text("Posizione del taglio") }
                     section(cut, soffits: soffits).frame(height: 260).accessibilityLabel("Sezione verticale quotata")
@@ -2023,7 +2051,8 @@ struct SurveyVerticalSectionView: View {
 
     private func section(_ cut: Cut, soffits: [SurveySoffit]) -> some View {
         Canvas { context, size in
-            let top = max(walls.compactMap { record.wallHeight($0) }.max() ?? 2.7, soffits.map(\.top).max() ?? 0)
+            let ceiling = ceilingHeight
+            let top = max(ceiling, walls.compactMap { record.wallHeight($0) }.max() ?? 0, soffits.map(\.top).max() ?? 0)
             let scale = min((size.width - 38) / (cut.u.upperBound - cut.u.lowerBound), (size.height - 46) / top)
             guard scale > 0 else { return }
             func point(_ x: Double, _ y: Double) -> CGPoint {
@@ -2057,15 +2086,31 @@ struct SurveyVerticalSectionView: View {
             for i in stride(from: 0, to: max(0, crossings.count - 1), by: 2) {
                 let a = point(crossings[i], 0), b = point(crossings[i + 1], 0)
                 context.stroke(Path { $0.move(to: a); $0.addLine(to: b) }, with: .color(.primary), lineWidth: 2)
+                let upperA = point(crossings[i], ceiling), upperB = point(crossings[i + 1], ceiling)
+                context.stroke(Path { $0.move(to: upperA); $0.addLine(to: upperB) }, with: .color(.primary), lineWidth: 2)
+                let label = CGPoint(x: (upperA.x + upperB.x) / 2, y: upperA.y - 10)
+                SurveyDimension.label(context, text: "Soffitto " + SurveyCanvas.measure(ceiling), at: label, color: .primary)
             }
             for volume in soffits {
-                guard let span = cut.span(volume.footprint) else { continue }
-                let shape = box(span.lowerBound, span.upperBound, volume.bottom, volume.top)
-                context.fill(shape, with: .color(.orange.opacity(0.28)))
-                context.stroke(shape, with: .color(.orange), lineWidth: 1.3)
-                let label = point((span.lowerBound + span.upperBound) / 2, volume.bottom)
-                SurveyDimension.label(context, text: SurveyCanvas.measure(volume.bottom),
-                                      at: CGPoint(x: label.x, y: label.y + 13), color: .orange)
+                for span in spans(for: volume, cut: cut) {
+                    let shape = box(span.lowerBound, span.upperBound, volume.bottom, volume.top)
+                    context.fill(shape, with: .color(.orange.opacity(0.20)))
+                    context.stroke(shape, with: .color(.orange), lineWidth: 1.3)
+                    var clipped = context
+                    clipped.clip(to: shape)
+                    let bounds = shape.boundingRect
+                    let h = bounds.height
+                    let hatch = Path { path in
+                        for x in stride(from: bounds.minX - h, through: bounds.maxX, by: 7) {
+                            path.move(to: CGPoint(x: x, y: bounds.maxY))
+                            path.addLine(to: CGPoint(x: x + h, y: bounds.minY))
+                        }
+                    }
+                    clipped.stroke(hatch, with: .color(.orange.opacity(0.8)), lineWidth: 0.8)
+                    let label = point((span.lowerBound + span.upperBound) / 2, volume.bottom)
+                    SurveyDimension.label(context, text: SurveyCanvas.measure(volume.bottom),
+                                          at: CGPoint(x: label.x, y: label.y + 13), color: .orange)
+                }
             }
         }
     }
@@ -2097,8 +2142,10 @@ private struct SurveyMeshView: UIViewRepresentable {
         material.isDoubleSided = true
         let volumeMaterial = SurveyMaterials.surface(UIColor(red: 0.91, green: 0.76, blue: 0.55, alpha: 1), roughness: 0.9)
         for volume in volumes {
-            soffits.addChildNode(SurveyMaterials.slab(volume.footprint, bottom: volume.bottom, top: volume.top,
-                                                      material: volumeMaterial))
+            for footprint in volume.footprints {
+                soffits.addChildNode(SurveyMaterials.slab(footprint, bottom: volume.bottom, top: volume.top,
+                                                          material: volumeMaterial))
+            }
         }
         for part in parts where part.valid {
             if part.surface == .soffit, !volumes.isEmpty { continue }
@@ -2363,7 +2410,7 @@ private struct SurveyModelView: UIViewRepresentable {
             let z = item.outline.reduce(0.0) { $0 + $1.z1 } / 4
             let height = item.heightM ?? 0.8
             boxes.append(.init(width: front.length, height: height, depth: item.outline[1].length,
-                x: x, y: (item.baseM ?? 0) + height / 2, z: z, angle: atan2(front.z2 - front.z1, front.x2 - front.x1),
+                x: x, y: height / 2, z: z, angle: atan2(front.z2 - front.z1, front.x2 - front.x1),
                 label: "Oggetto_" + item.name))
         }
         boxes += record.soffits(in: room).map { volume in
@@ -2384,9 +2431,11 @@ private struct SurveyModelView: UIViewRepresentable {
         for volume in record.soffits(in: room) {
             let top = min(volume.top, coloredPlan ? sectionHeight ?? volume.top : volume.top)
             guard top > volume.bottom else { continue }
-            let node = SurveyMaterials.slab(volume.footprint, bottom: volume.bottom, top: top, material: ceilingMaterial)
-            node.name = "Veletta o controsoffitto"
-            content.addChildNode(node)
+            for footprint in volume.footprints {
+                let node = SurveyMaterials.slab(footprint, bottom: volume.bottom, top: top, material: ceilingMaterial)
+                node.name = "Veletta o controsoffitto"
+                content.addChildNode(node)
+            }
         }
         let plaster = SurveyMaterials.surface(UIColor(red: 0.88, green: 0.85, blue: 0.80, alpha: 1), roughness: 0.88)
         let faces = record.wallFaces
@@ -2425,13 +2474,18 @@ private struct SurveyModelView: UIViewRepresentable {
         for item in record.furniture ?? [] where (room == nil || room == item.roomIndex) && !excluding.contains(item.id) {
             guard item.outline.count == 4, let front = item.outline.first,
                   front.length > 0.01, item.outline[1].length > 0.01 else { continue }
-            if coloredPlan, let sectionHeight, (item.baseM ?? 0) >= sectionHeight { continue }
             let width = front.length, depth = item.outline[1].length, height = item.heightM ?? 0.8
-            let node = SurveyMaterials.furnishing(item, width: width, depth: depth, height: height)
+            let shape = SurveyMaterials.furnishing(item, width: width, depth: depth, height: height)
+            let node = SCNNode()
+            let aligned = SCNNode()
+            if item.mirrored == true { shape.scale.x = -abs(shape.scale.x) }
+            aligned.addChildNode(shape)
+            let base = aligned.boundingBox.min.y
+            aligned.position.y = base.isFinite ? -base : Float(height / 2)
+            node.addChildNode(aligned)
             node.name = "Arredo:" + item.id.uuidString
-            node.position = SCNVector3(item.center.x, (item.baseM ?? 0) + height / 2, item.center.z)
-            node.eulerAngles.y = Float(-item.angle)
-            if item.mirrored == true { node.scale.x = -1 }
+            node.position = SCNVector3(item.center.x, 0, item.center.z)
+            node.eulerAngles = SCNVector3(0, -item.angle, 0)
             SurveyMaterials.configurePicking(node, cutoff: coloredPlan ? sectionHeight : nil)
             furnishing.addChildNode(node)
         }
@@ -2594,8 +2648,7 @@ private enum SurveyMaterials {
         let face = item.footprint
         let center = item.center, c = cos(item.angle), s = sin(item.angle)
         let height = item.heightM ?? 0.8
-        let y = min((item.baseM ?? 0) + height + 0.025, cutoff.map { $0 + 0.01 } ?? .infinity)
-            - (item.baseM ?? 0) - height / 2
+        let y = min(height + 0.025, cutoff.map { $0 + 0.01 } ?? .infinity)
         let material = SCNMaterial()
         material.lightingModel = .constant
         material.diffuse.contents = UIColor.systemBlue
@@ -2921,16 +2974,8 @@ private enum SurveyMaterials {
         asset.position = SCNVector3(-Double(bounds.min.x + bounds.max.x) / 2,
                                     -Double(bounds.min.y + bounds.max.y) / 2,
                                     -Double(bounds.min.z + bounds.max.z) / 2)
-        let measuredRatio = log(width / depth)
-        let modelRatio = log(size.width / size.depth)
-        let quarterTurn = abs(measuredRatio + modelRatio) + 0.25 < abs(measuredRatio - modelRatio)
         normalizing.addChildNode(asset)
-        if quarterTurn {
-            normalizing.scale = SCNVector3(depth / size.width, height / size.height, width / size.depth)
-            normalizing.eulerAngles.y = .pi / 2
-        } else {
-            normalizing.scale = SCNVector3(width / size.width, height / size.height, depth / size.depth)
-        }
+        normalizing.scale = SCNVector3(width / size.width, height / size.height, depth / size.depth)
         return normalizing
     }
 

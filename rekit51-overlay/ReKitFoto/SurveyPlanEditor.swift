@@ -222,19 +222,16 @@ struct SurveyPlanEditor: View {
                         do { try save(record); dismiss() } catch { self.error = error.localizedDescription }
                     }.accessibilityIdentifier("saveSurveyPlan")
                 }
-                ToolbarItem(placement: .secondaryAction) {
-                    Button("Annulla modifica") {
-                        guard let previous = history.popLast() else { return }
-                        redoHistory.append(record)
-                        record = previous
-                        error = ""
-                    }.disabled(history.isEmpty)
-                    Button("Ripristina modifica") {
-                        guard let next = redoHistory.popLast() else { return }
-                        history.append(record)
-                        record = next
-                        error = ""
-                    }.disabled(redoHistory.isEmpty)
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button { stepHistory(back: true) } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                    }.accessibilityLabel("Annulla modifica").accessibilityIdentifier("surveyUndo")
+                        .disabled(history.isEmpty)
+                    Button { stepHistory(back: false) } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                    }.accessibilityLabel("Ripristina modifica").accessibilityIdentifier("surveyRedo")
+                        .disabled(redoHistory.isEmpty)
+                    Spacer()
                 }
             }
             .onChange(of: dragMode) { _ in
@@ -407,8 +404,12 @@ struct SurveyPlanEditor: View {
     private var wallQuotes: [SurveyWallQuote] {
         guard dragMode != .pan else { return [] }
         var quotes = showWallAngles
-            ? SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: activeWall) : []
+            ? SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: nil) : []
         if let activeWall, record.walls.indices.contains(activeWall) {
+            if showWallAngles {
+                quotes.removeAll { $0.wall == activeWall || $0.reference == activeWall }
+                quotes += SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: activeWall)
+            }
             let range = record.wallSections.first { $0.contains(activeWall) } ?? record.walls.indices
             quotes += SurveyWallQuote.distances(walls: record.walls, selected: activeWall, range: range)
         }
@@ -442,14 +443,18 @@ struct SurveyPlanEditor: View {
             let moving = first.distance(to: quote.pivot) < last.distance(to: quote.pivot) ? last : first
             let angle = (value - quote.value) * quote.direction * .pi / 180
             let x = moving.x - quote.pivot.x, z = moving.z - quote.pivot.z
-            changed = moveEndpoint(wall, deltaX: x * cos(angle) - z * sin(angle) - x,
-                                   deltaZ: x * sin(angle) + z * cos(angle) - z, endpoint: moving)
+            let destination = SurveyPoint(x: quote.pivot.x + x * cos(angle) - z * sin(angle),
+                                          z: quote.pivot.z + x * sin(angle) + z * cos(angle))
+            changed = moveEndpoint(wall, deltaX: 0, deltaZ: 0, endpoint: moving,
+                                   destinations: [(moving, destination)])
         case .distance:
             changed = shiftWall(wall, by: (quote.value - value) * quote.direction)
         }
         if changed { wallQuote = nil }
         else {
-            wallQuoteError = error.isEmpty ? "Sposta la parete da 0,005 a 5 m per modifica." : error
+            wallQuoteError = error.isEmpty
+                ? (quote.kind == .angle ? "L’angolo non è applicabile al contorno." : "Sposta la parete da 0,005 a 5 m per modifica.")
+                : error
             error = ""
         }
     }
@@ -595,7 +600,7 @@ struct SurveyPlanEditor: View {
         }
         let anchor = originals.first { ($0.libraryModel ?? SurveyFurnitureModel.match($0.name)) == .sofa } ?? first
         guard var item = model.make(room: anchor.roomIndex, center: anchor.center, angle: anchor.angle) else { return }
-        item.baseM = anchor.baseM
+        item.baseM = 0
         let ids = selectedObjects
         update(clearMerged: false) { plan in
             plan.furniture = (plan.furniture ?? []).filter { !ids.contains($0.id) } + [item]
@@ -938,8 +943,29 @@ struct SurveyPlanEditor: View {
         return result
     }
 
+    private func stepHistory(back: Bool) {
+        if back {
+            guard let previous = history.popLast() else { return }
+            redoHistory.append(record)
+            record = previous
+        } else {
+            guard let next = redoHistory.popLast() else { return }
+            history.append(record)
+            record = next
+        }
+        inlineMeasure = false
+        measureFocused = false
+        activeOpeningID = nil
+        activeWall = nil
+        activeRoom = nil
+        selectedObjects.removeAll()
+        if !record.walls.indices.contains(selected) { selected = 0 }
+        error = ""
+    }
+
     private func update(clearMerged: Bool = true, _ change: (inout SurveyRecord) -> Void) {
         history.append(record)
+        if history.count > 10 { history.removeFirst(history.count - 10) }
         redoHistory.removeAll()
         var updated = record
         change(&updated)
@@ -1457,7 +1483,7 @@ struct SurveyObjectEditor: View {
         object.importedModelID = importedModelID
         object.bundledModel = importedModelID == nil ? item.bundledModel : nil
         object.facePhotos = item.facePhotos
-        object.baseM = item.baseM
+        object.baseM = 0
         object.mirrored = mirrored ? true : nil
         save(object)
     }

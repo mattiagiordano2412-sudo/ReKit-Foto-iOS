@@ -24,6 +24,9 @@ struct RoomSurveysView: View {
     @State private var recordVideos = false
     @AppStorage("surveyUseUltraWide") private var useUltraWide = false
     @State private var sketch = false
+    @State private var wideVideo = false
+    @State private var recordedWideVideo: URL?
+    @State private var wideVideoExport = false
     @State private var newlySaved: SurveyRecord?
     @State private var appendTarget: SurveyRecord?
     @State private var pendingCaptureError: String?
@@ -59,8 +62,16 @@ struct RoomSurveysView: View {
                 }
                 #endif
                 Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
-                if SurveyCameraController.ultraWideFormat != nil {
-                    Toggle("Grandangolo 0,5×", isOn: $useUltraWide).accessibilityIdentifier("surveyUltraWide")
+                Toggle("Grandangolo 0,5×", isOn: $useUltraWide)
+                    .accessibilityIdentifier("surveyUltraWide")
+                if useUltraWide && SurveyCameraController.ultraWideFormat == nil {
+                    Text("Il rilievo su questo iPhone usa la fotocamera standard. Per un video a 0,5× usa Ripresa grandangolare.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                if AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) != nil {
+                    Button { wideVideo = true } label: {
+                        Label("Ripresa grandangolare 0,5×", systemImage: "video")
+                    }
                 }
                 Text("Per inserire aperture e arredi in automatico, usa la scansione LiDAR. Puoi salvare anche il video.")
                     .font(.footnote).foregroundStyle(.secondary)
@@ -81,6 +92,24 @@ struct RoomSurveysView: View {
         }
         .navigationDestination(isPresented: Binding(get: { newlySaved != nil }, set: { if !$0 { newlySaved = nil } })) {
             if let newlySaved { detail(newlySaved) }
+        }
+        .fullScreenCover(isPresented: $wideVideo, onDismiss: {
+            if recordedWideVideo != nil { wideVideoExport = true }
+        }) {
+            SurveyWideVideo { result in
+                wideVideo = false
+                switch result {
+                case .success(let url): recordedWideVideo = url
+                case .failure(let error): pendingCaptureError = error.localizedDescription
+                }
+            } close: { wideVideo = false }
+                .ignoresSafeArea()
+        }
+        .sheet(isPresented: $wideVideoExport, onDismiss: {
+            if let recordedWideVideo { try? FileManager.default.removeItem(at: recordedWideVideo) }
+            recordedWideVideo = nil
+        }) {
+            if let recordedWideVideo { SurveyWideVideoShare(url: recordedWideVideo) }
         }
         .fullScreenCover(item: $capture, onDismiss: finishPresentation) { mode in
             SurveyCaptureFlow(firstRoomName: roomName, projectId: projectId, recordVideos: recordVideos, useUltraWide: useUltraWide,
@@ -977,6 +1006,157 @@ enum SurveyDimension {
     }
 }
 
+private struct SurveyWideVideoShare: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+private struct SurveyWideVideo: UIViewControllerRepresentable {
+    let finished: (Result<URL, Error>) -> Void
+    let close: () -> Void
+
+    func makeUIViewController(context: Context) -> SurveyWideVideoController {
+        SurveyWideVideoController(finished: finished, close: close)
+    }
+
+    func updateUIViewController(_ controller: SurveyWideVideoController, context: Context) {}
+}
+
+private final class SurveyWideVideoController: UIViewController, AVCaptureFileOutputRecordingDelegate {
+    private let session = AVCaptureSession()
+    private let movie = AVCaptureMovieFileOutput()
+    private let captureQueue = DispatchQueue(label: "it.rekit.ultrawide-video")
+    private let preview = AVCaptureVideoPreviewLayer()
+    private let recordButton = UIButton(type: .system)
+    private let closeButton = UIButton(type: .system)
+    private let finished: (Result<URL, Error>) -> Void
+    private let close: () -> Void
+
+    init(finished: @escaping (Result<URL, Error>) -> Void, close: @escaping () -> Void) {
+        self.finished = finished
+        self.close = close
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        preview.session = session
+        preview.videoGravity = .resizeAspectFill
+        view.layer.addSublayer(preview)
+
+        recordButton.setTitle("Registra 0,5×", for: .normal)
+        recordButton.isEnabled = false
+        recordButton.addAction(UIAction { [weak self] _ in self?.toggleRecording() }, for: .touchUpInside)
+        closeButton.setTitle("Chiudi", for: .normal)
+        closeButton.addAction(UIAction { [weak self] _ in self?.close() }, for: .touchUpInside)
+        let buttons = UIStackView(arrangedSubviews: [closeButton, recordButton])
+        buttons.distribution = .fillEqually
+        buttons.backgroundColor = .black.withAlphaComponent(0.8)
+        buttons.translatesAutoresizingMaskIntoConstraints = false
+        for button in [closeButton, recordButton] { button.tintColor = .white }
+        view.addSubview(buttons)
+        NSLayoutConstraint.activate([
+            buttons.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            buttons.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            buttons.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
+            buttons.heightAnchor.constraint(equalToConstant: 56)
+        ])
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] allowed in
+            guard let self else { return }
+            if allowed { self.captureQueue.async { self.configure() } }
+            else {
+                DispatchQueue.main.async { self.finished(.failure(SurveyError(message: "Abilita l’accesso alla fotocamera."))) }
+            }
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        preview.frame = view.bounds
+        if let connection = preview.connection { applyVideoOrientation(to: connection) }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        captureQueue.async { [session] in
+            if session.isRunning { session.stopRunning() }
+        }
+    }
+
+    private func configure() {
+        do {
+            guard let device = AVCaptureDevice.default(.builtInUltraWideCamera, for: .video, position: .back) else {
+                throw SurveyError(message: "Questo iPhone non dispone della fotocamera 0,5×.")
+            }
+            let input = try AVCaptureDeviceInput(device: device)
+            guard session.canAddInput(input), session.canAddOutput(movie) else {
+                throw SurveyError(message: "Impossibile avviare la ripresa grandangolare.")
+            }
+            session.beginConfiguration()
+            session.addInput(input)
+            session.addOutput(movie)
+            session.commitConfiguration()
+            session.startRunning()
+            DispatchQueue.main.async { self.recordButton.isEnabled = self.viewIfLoaded?.window != nil }
+        } catch {
+            DispatchQueue.main.async { self.finished(.failure(error)) }
+        }
+    }
+
+    private func applyVideoOrientation(to connection: AVCaptureConnection) {
+        let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+        if #available(iOS 17.0, *) {
+            let angle: CGFloat
+            switch orientation {
+            case .portraitUpsideDown: angle = 270
+            case .landscapeLeft: angle = 180
+            case .landscapeRight: angle = 0
+            default: angle = 90
+            }
+            if connection.isVideoRotationAngleSupported(angle) { connection.videoRotationAngle = angle }
+        } else if connection.isVideoOrientationSupported {
+            switch orientation {
+            case .portraitUpsideDown: connection.videoOrientation = .portraitUpsideDown
+            case .landscapeLeft: connection.videoOrientation = .landscapeLeft
+            case .landscapeRight: connection.videoOrientation = .landscapeRight
+            default: connection.videoOrientation = .portrait
+            }
+        }
+    }
+
+    private func toggleRecording() {
+        if movie.isRecording {
+            recordButton.isEnabled = false
+            movie.stopRecording()
+            return
+        }
+        if let connection = movie.connection(with: .video) { applyVideoOrientation(to: connection) }
+        closeButton.isEnabled = false
+        recordButton.setTitle("Termina", for: .normal)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ReKit-Grandangolo-" + UUID().uuidString + ".mov")
+        movie.startRecording(to: url, recordingDelegate: self)
+    }
+
+    func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo url: URL,
+                    from connections: [AVCaptureConnection], error: Error?) {
+        DispatchQueue.main.async {
+            if let error, (error as NSError).userInfo[AVErrorRecordingSuccessfullyFinishedKey] as? Bool != true {
+                try? FileManager.default.removeItem(at: url)
+                self.finished(.failure(error))
+            } else { self.finished(.success(url)) }
+        }
+    }
+}
+
 private struct NativeRoomScanner: UIViewControllerRepresentable {
     let firstRoomName: String
     let recordVideos: Bool
@@ -1223,6 +1403,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private let worldSession = ARSession()
     private let soffitOverlay = CAShapeLayer()
+    private let soffitHatch = CAShapeLayer()
+    private let soffitHatchMask = CAShapeLayer()
     private let liveRoom = LiveRoomPreview(frame: .zero)
     private var captureControls: UIStackView?
     private var liveSoffits = SurveyLiveSoffits.Result.empty
@@ -1332,6 +1514,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                     self.soffitOverlay.shadowOpacity = 0.9
                     self.soffitOverlay.shadowRadius = 2
                     self.soffitOverlay.shadowOffset = .zero
+                    self.soffitHatch.strokeColor = UIColor.systemOrange.withAlphaComponent(0.90).cgColor
+                    self.soffitHatch.lineWidth = 2
+                    self.soffitHatch.fillColor = nil
+                    self.soffitHatchMask.fillColor = UIColor.white.cgColor
+                    self.soffitHatch.mask = self.soffitHatchMask
+                    capture.layer.addSublayer(self.soffitHatch)
                     capture.layer.addSublayer(self.soffitOverlay)
                     self.installLiveRoom()
                     self.view.layoutIfNeeded()
@@ -1360,13 +1548,15 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard let captureControls else { return }
         liveRoom.translatesAutoresizingMaskIntoConstraints = false
         view.insertSubview(liveRoom, belowSubview: captureControls)
-        let height = liveRoom.heightAnchor.constraint(equalToConstant: 140)
+        let height = liveRoom.heightAnchor.constraint(equalTo: view.safeAreaLayoutGuide.heightAnchor, multiplier: 0.30)
         height.priority = .defaultHigh
+        let width = liveRoom.widthAnchor.constraint(equalTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.72)
+        width.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            liveRoom.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
+            liveRoom.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
             liveRoom.bottomAnchor.constraint(equalTo: captureControls.topAnchor, constant: -10),
             liveRoom.topAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            liveRoom.widthAnchor.constraint(equalToConstant: 168), height
+            width, liveRoom.widthAnchor.constraint(lessThanOrEqualToConstant: 380), height
         ])
     }
 
@@ -1538,7 +1728,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         if lidar != nil, frame.timestamp - lastProgressUpdate >= 1 {
             updateMesh(from: frame)
             lastProgressUpdate = frame.timestamp
-            let lens = source.configuration?.videoFormat.captureDeviceType == .builtInUltraWideCamera ? "0,5× · " : ""
+            let isUltraWide = source.configuration?.videoFormat.captureDeviceType == .builtInUltraWideCamera
+            let lens = isUltraWide ? "0,5× · " : (useUltraWide ? "1× (0,5× LiDAR non disponibile) · " : "1× · ")
             if liveSoffits.profiles > 0 {
                 prompt.text = lens + "Profili ribassati rilevati: \(liveSoffits.profiles) · Contorno arancione."
             } else if meshAnchors.isEmpty {
@@ -1579,6 +1770,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard let capture = lidar, let orientation = view.window?.windowScene?.interfaceOrientation,
               case .normal = frame.camera.trackingState else {
             soffitOverlay.path = nil
+            soffitHatchMask.path = nil
             return
         }
         let size = capture.bounds.size
@@ -1597,8 +1789,27 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             guard let a = screen(edge.start), let b = screen(edge.end) else { continue }
             path.move(to: a); path.addLine(to: b)
         }
+        let mask = CGMutablePath()
+        for cell in liveSoffits.cells {
+            let vertices = cell.compactMap(screen)
+            guard vertices.count == cell.count, let first = vertices.first else { continue }
+            mask.move(to: first)
+            mask.addLines(between: vertices)
+            mask.closeSubpath()
+        }
+        let hatch = CGMutablePath()
+        if !mask.isEmpty {
+            for x in stride(from: -size.height, through: size.width, by: 9) {
+                hatch.move(to: CGPoint(x: x, y: size.height))
+                hatch.addLine(to: CGPoint(x: x + size.height, y: 0))
+            }
+        }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        soffitHatch.frame = capture.bounds
+        soffitHatchMask.frame = soffitHatch.bounds
+        soffitHatchMask.path = mask
+        soffitHatch.path = hatch
         soffitOverlay.frame = capture.bounds
         soffitOverlay.path = path
         CATransaction.commit()
@@ -1622,6 +1833,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         startupTimeout = nil
         recordingIndicator.isHidden = true
         soffitOverlay.path = nil
+        soffitHatchMask.path = nil
         liveRoom.end()
         videoTimer?.invalidate()
         videoTimer = nil
@@ -1733,10 +1945,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         let personalModels = SurveyPersonalLibrary.models()
         let objects: [SurveyFurniture] = capture.objects.compactMap { object in
             guard var item = furniture(object) else { return nil }
-            if let floor {
-                let bottom = Double(object.transform.columns.3.y - object.dimensions.y / 2) - floor
-                if bottom.isFinite { item.baseM = max(0, bottom) }
-            }
+            item.baseM = 0
             let category = String(describing: object.category).prefix { $0 != "(" }
             switch category {
             case "sink": item.fixture = .basin

@@ -563,7 +563,8 @@ enum SurveyLiveSoffits {
         let ceiling: Float?
         let profiles: Int
         let edges: [Edge]
-        static let empty = Self(ceiling: nil, profiles: 0, edges: [])
+        let cells: [[SIMD3<Float>]]
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [])
     }
 
     private struct Cell: Hashable {
@@ -587,6 +588,7 @@ enum SurveyLiveSoffits {
         let measured = supported.max().map { Float($0) * verticalStep }
         guard let top = [ceiling, measured].compactMap({ $0 }).filter(\.isFinite).max() else { return .empty }
         var edges: [Edge] = []
+        var faces: [[SIMD3<Float>]] = []
         var profiles = 0
         var remaining = candidates.filter { (0.11...1.15).contains(top - $0.point.y) }
 
@@ -621,6 +623,7 @@ enum SurveyLiveSoffits {
                     let x = Float(cell.x) * horizontalStep, z = Float(cell.z) * horizontalStep
                     let corners = [SIMD3(x + horizontalStep, y, z), SIMD3(x + horizontalStep, y, z + horizontalStep),
                                    SIMD3(x, y, z + horizontalStep), SIMD3(x, y, z)]
+                    faces.append(corners)
                     for (index, side) in sides.enumerated() {
                         guard cells[Cell(x: cell.x + side.0, z: cell.z + side.1)] == nil else { continue }
                         edges.append(.init(start: corners[index], end: corners[(index + 1) % 4]))
@@ -628,7 +631,7 @@ enum SurveyLiveSoffits {
                 }
             }
         }
-        return .init(ceiling: top, profiles: profiles, edges: edges)
+        return .init(ceiling: top, profiles: profiles, edges: edges, cells: faces)
     }
 }
 
@@ -641,6 +644,23 @@ struct SurveySoffit: Identifiable {
     let angle: Double
     let top: Double
     var bottom: Double
+    var pieces: [FootprintPiece] = []
+
+    struct FootprintPiece {
+        let center: SurveyPoint
+        let width: Double
+        let depth: Double
+    }
+
+    var footprints: [[SurveyPoint]] {
+        (pieces.isEmpty ? [FootprintPiece(center: center, width: width, depth: depth)] : pieces).map { item in
+            SurveySketch.rectangle(width: item.width, depth: item.depth).map {
+                let u = $0.x - item.width / 2, v = $0.z - item.depth / 2
+                return .init(x: item.center.x + u * cos(angle) - v * sin(angle),
+                             z: item.center.z + u * sin(angle) + v * cos(angle))
+            }
+        }
+    }
 
     var footprint: [SurveyPoint] {
         SurveySketch.rectangle(width: width, depth: depth).map {
@@ -944,19 +964,37 @@ struct SurveyRecord: Codable, Identifiable {
                     }
                 }
                 let us = queue.map(\.u), vs = queue.map(\.v)
-                guard queue.count >= 3, let u0 = us.min(), let u1 = us.max(), let v0 = vs.min(), let v1 = vs.max(),
-                      Double(Set(queue.map { Cell(u: $0.u, v: $0.v, level: 0) }).count)
-                        / Double((u1 - u0 + 1) * (v1 - v0 + 1)) >= 0.55 else { continue }
+                let occupied = Set(queue.map { Cell(u: $0.u, v: $0.v, level: 0) })
+                guard occupied.count >= 2, let u0 = us.min(), let u1 = us.max(), let v0 = vs.min(), let v1 = vs.max() else { continue }
                 let heights = queue.flatMap { cells[$0] ?? [] }.sorted()
                 guard !heights.isEmpty else { continue }
                 let u = Double(u0 + u1 + 1) * grid / 2, v = Double(v0 + v1 + 1) * grid / 2
                 let id = "\(roomIndex):\(first.level):\(first.u):\(first.v)"
                 let measured = heights[heights.count / 2]
                 let bottom = soffitHeights?[id] ?? measured
+                func center(_ left: Int, _ right: Int, _ start: Int, _ end: Int) -> SurveyPoint {
+                    let u = Double(left + right + 1) * grid / 2
+                    let v = Double(start + end + 1) * grid / 2
+                    return .init(x: axis.x1 + u * c - v * s, z: axis.z1 + u * s + v * c)
+                }
+                var pieces: [SurveySoffit.FootprintPiece] = []
+                var available = occupied
+                let orderedCells = occupied.sorted { ($0.v, $0.u) < ($1.v, $1.u) }
+                for cell in orderedCells where available.contains(cell) {
+                    let x0 = cell.u, z0 = cell.v
+                    var x1 = x0, z1 = z0
+                    while available.contains(Cell(u: x1 + 1, v: z0, level: 0)) { x1 += 1 }
+                    while (x0...x1).allSatisfy({ available.contains(Cell(u: $0, v: z1 + 1, level: 0)) }) { z1 += 1 }
+                    for z in z0...z1 {
+                        for x in x0...x1 { available.remove(Cell(u: x, v: z, level: 0)) }
+                    }
+                    pieces.append(.init(center: center(x0, x1, z0, z1),
+                                        width: Double(x1 - x0 + 1) * grid, depth: Double(z1 - z0 + 1) * grid))
+                }
                 volumes.append(.init(id: id, room: roomIndex,
                     center: .init(x: axis.x1 + u * c - v * s, z: axis.z1 + u * s + v * c),
                     width: Double(u1 - u0 + 1) * grid, depth: Double(v1 - v0 + 1) * grid,
-                    angle: angle, top: top, bottom: min(top - 0.03, max(0, bottom))))
+                    angle: angle, top: top, bottom: min(top - 0.03, max(0, bottom)), pieces: pieces))
             }
             return volumes
         }
@@ -1170,7 +1208,7 @@ struct SurveyRevitPackage: Codable {
             }
             return Item(id: item.id, name: item.name, category: category,
                         x: item.outline.reduce(0.0) { $0 + $1.x1 } / 4,
-                        y: -item.outline.reduce(0.0) { $0 + $1.z1 } / 4, base: item.baseM ?? 0,
+                        y: -item.outline.reduce(0.0) { $0 + $1.z1 } / 4, base: 0,
                         width: width, depth: depth, height: height,
                         rotation: -atan2(first.z2 - first.z1, first.x2 - first.x1))
         }
