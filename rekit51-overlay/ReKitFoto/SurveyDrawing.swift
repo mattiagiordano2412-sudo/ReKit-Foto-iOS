@@ -554,6 +554,12 @@ enum SurveyLiveSoffits {
         let area: Float
     }
 
+    struct Riser {
+        let center: SIMD3<Float>
+        let bottom: Float
+        let top: Float
+    }
+
     struct Edge {
         let start: SIMD3<Float>
         let end: SIMD3<Float>
@@ -564,17 +570,29 @@ enum SurveyLiveSoffits {
         let profiles: Int
         let edges: [Edge]
         let cells: [[SIMD3<Float>]]
-        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [])
+        fileprivate let undersideLevels: [Cell: [Float]]
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], undersideLevels: [:])
+
+        func containsUnderside(_ point: SIMD3<Float>) -> Bool {
+            guard abs(point.x) < 500, abs(point.z) < 500 else { return false }
+            let key = SurveyLiveSoffits.cell(at: point)
+            return undersideLevels[key]?.contains(where: { abs($0 - point.y) < 0.075 }) == true
+        }
     }
 
-    private struct Cell: Hashable {
+    fileprivate struct Cell: Hashable {
         let x: Int
         let z: Int
     }
 
-    static func detect(_ samples: [Sample], minimumHeight: Float, ceiling: Float?) -> Result {
-        let horizontalStep: Float = 0.18
-        let verticalStep: Float = 0.08
+    private static let horizontalStep: Float = 0.16
+
+    private static func cell(at p: SIMD3<Float>) -> Cell {
+        Cell(x: Int(floor(p.x / horizontalStep)), z: Int(floor(p.z / horizontalStep)))
+    }
+
+    static func detect(_ samples: [Sample], risers: [Riser] = [], minimumHeight: Float, ceiling: Float?) -> Result {
+        let verticalStep: Float = 0.065
         let candidates = samples.filter {
             let p = $0.point
             return p.x.isFinite && p.y.isFinite && p.z.isFinite && abs(p.x) < 500 && abs(p.y) < 500 && abs(p.z) < 500
@@ -586,21 +604,24 @@ enum SurveyLiveSoffits {
             return band.count >= 5 && band.reduce(Float.zero) { $0 + $1.area } >= 0.24
         }
         let measured = supported.max().map { Float($0) * verticalStep }
-        guard let top = [ceiling, measured].compactMap({ $0 }).filter(\.isFinite).max() else { return .empty }
+        let top = [ceiling, measured].compactMap { $0 }.filter(\.isFinite).max()
+        let horizontal = Dictionary(grouping: candidates, by: { cell(at: $0.point) })
+        let vertical = Dictionary(grouping: risers.filter {
+            $0.center.x.isFinite && $0.center.z.isFinite && abs($0.center.x) < 500 && abs($0.center.z) < 500
+        }, by: { cell(at: $0.center) })
         var edges: [Edge] = []
         var faces: [[SIMD3<Float>]] = []
+        var undersideLevels: [Cell: [Float]] = [:]
         var profiles = 0
-        var remaining = candidates.filter { (0.11...1.15).contains(top - $0.point.y) }
+        var remaining = candidates
 
         // Seed each layer from its densest height band, joining samples across bin boundaries.
         while let seed = Dictionary(grouping: remaining, by: { Int(($0.point.y / verticalStep).rounded()) })
             .max(by: { $0.value.count < $1.value.count }) {
             let level = Float(seed.key) * verticalStep
-            let band = remaining.filter { abs($0.point.y - level) <= 0.085 }
-            remaining.removeAll { abs($0.point.y - level) <= 0.085 }
-            let cells = Dictionary(grouping: band) {
-                Cell(x: Int(floor($0.point.x / horizontalStep)), z: Int(floor($0.point.z / horizontalStep)))
-            }
+            let band = remaining.filter { abs($0.point.y - level) <= 0.048 }
+            remaining.removeAll { abs($0.point.y - level) <= 0.048 }
+            let cells = Dictionary(grouping: band, by: { cell(at: $0.point) })
             var unseen = Set(cells.keys)
             let sides = [(1, 0), (0, 1), (-1, 0), (0, -1)]
             while let first = unseen.popFirst() {
@@ -616,22 +637,54 @@ enum SurveyLiveSoffits {
                 }
                 let points = component.flatMap { cells[$0] ?? [] }
                 let area = points.reduce(Float.zero) { $0 + $1.area }
-                guard component.count >= 3, points.count >= 6, area >= 0.08 else { continue }
+                guard component.count >= 2, points.count >= 4, area >= 0.045 else { continue }
                 let y = points.reduce(Float.zero) { $0 + $1.point.y } / Float(points.count)
-                profiles += 1
+                var confirmed: [Cell: [Int: Float]] = [:]
                 for cell in component {
+                    for (index, side) in sides.enumerated() {
+                        let outside = Cell(x: cell.x + side.0, z: cell.z + side.1)
+                        guard cells[outside] == nil else { continue }
+                        let further = Cell(x: outside.x + side.0, z: outside.z + side.1)
+                        let neighbors = (horizontal[outside] ?? []) + (horizontal[further] ?? [])
+                        let upper = neighbors.filter { (0.060...0.95).contains($0.point.y - y) }
+                        guard upper.count >= 2, upper.reduce(Float.zero, { $0 + $1.area }) >= 0.045 else { continue }
+                        let upperY = upper.map { $0.point.y }.sorted()[upper.count / 2]
+                        let risers = (vertical[cell] ?? []) + (vertical[outside] ?? [])
+                        guard risers.contains(where: {
+                            $0.bottom <= y + 0.09 && $0.bottom >= y - 0.14
+                                && $0.top >= y + 0.035 && $0.top <= upperY + 0.12
+                        }) else { continue }
+                        confirmed[cell, default: [:]][index] = upperY
+                    }
+                }
+                guard confirmed.count >= 2 else { continue }
+                // A riser must be supported along a run, rather than by one isolated vertical patch.
+                let visible = Set(component.filter { cell in
+                    (-2...2).contains { dx in
+                        (-2...2).contains { dz in confirmed[Cell(x: cell.x + dx, z: cell.z + dz)] != nil }
+                    }
+                })
+                profiles += 1
+                for cell in component where visible.contains(cell) {
+                    undersideLevels[cell, default: []].append(y)
                     let x = Float(cell.x) * horizontalStep, z = Float(cell.z) * horizontalStep
                     let corners = [SIMD3(x + horizontalStep, y, z), SIMD3(x + horizontalStep, y, z + horizontalStep),
                                    SIMD3(x, y, z + horizontalStep), SIMD3(x, y, z)]
                     faces.append(corners)
                     for (index, side) in sides.enumerated() {
-                        guard cells[Cell(x: cell.x + side.0, z: cell.z + side.1)] == nil else { continue }
-                        edges.append(.init(start: corners[index], end: corners[(index + 1) % 4]))
+                        guard !visible.contains(Cell(x: cell.x + side.0, z: cell.z + side.1)) else { continue }
+                        let a = corners[index], b = corners[(index + 1) % 4]
+                        edges.append(.init(start: a, end: b))
+                        if let high = confirmed[cell]?[index] {
+                            let upperA = SIMD3(a.x, high, a.z), upperB = SIMD3(b.x, high, b.z)
+                            faces.append([a, b, upperB, upperA])
+                            edges.append(.init(start: upperA, end: upperB))
+                        }
                     }
                 }
             }
         }
-        return .init(ceiling: top, profiles: profiles, edges: edges, cells: faces)
+        return .init(ceiling: top, profiles: profiles, edges: edges, cells: faces, undersideLevels: undersideLevels)
     }
 }
 

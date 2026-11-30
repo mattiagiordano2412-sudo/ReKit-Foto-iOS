@@ -1419,6 +1419,9 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private var textureTimestamp: TimeInterval = -.infinity
     private var lastProgressUpdate: TimeInterval = -.infinity
     private var lidarRuns = 0
+    private var needsTrackingRecovery = false
+    private var waitingForTracking = false
+    private var lastWorldMap: ARWorldMap?
     private var automaticStart: Task<Void, Never>?
     private var startupTimeout: Task<Void, Never>?
     private let textureContext = CIContext(options: [.cacheIntermediates: false])
@@ -1666,22 +1669,55 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         return configuration
     }
 
-    private func beginLiDARWhenReady() {
+    private func beginLiDARWhenReady(after previousTimestamp: TimeInterval? = nil) {
         automaticStart?.cancel()
         automaticStart = Task { @MainActor [weak self] in
-            for _ in 0..<20 {
+            for _ in 0..<60 {
                 guard !Task.isCancelled, let self, !self.completed, !self.active else { return }
-                if self.worldSession.currentFrame != nil { break }
+                if let frame = self.worldSession.currentFrame, frame.timestamp > (previousTimestamp ?? -.infinity),
+                   case .normal = frame.camera.trackingState {
+                    self.waitingForTracking = false
+                    self.startLiDAR()
+                    return
+                }
                 try? await Task.sleep(nanoseconds: 100_000_000)
             }
-            guard !Task.isCancelled, let self, self.viewIfLoaded?.window != nil else { return }
-            self.startLiDAR()
+            guard !Task.isCancelled, let self else { return }
+            self.waitingForTracking = false
+            if previousTimestamp != nil { self.needsTrackingRecovery = true }
+            self.prompt.text = "Tracciamento in attesa. Inquadra una parete con dettagli e muovi lentamente l’iPhone."
+            self.refreshCaptureButton()
         }
     }
 
     private func startLiDAR() {
         guard let lidar, started, !active, !processing, !completed,
               AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+        if needsTrackingRecovery {
+            if !scanned.isEmpty && lastWorldMap == nil {
+                prompt.text = "Tracciamento perso. Usa Verifica pianta del piano per conservare i locali già acquisiti."
+                return
+            }
+            let configuration = meshConfiguration()
+            if !scanned.isEmpty { configuration.initialWorldMap = lastWorldMap }
+            let previousTimestamp = worldSession.currentFrame?.timestamp ?? -.infinity
+            worldSession.run(configuration, options: [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction])
+            needsTrackingRecovery = false
+            waitingForTracking = true
+            lidarRuns = 0
+            prompt.text = scanned.isEmpty ? "Ripristino del tracciamento LiDAR…"
+                : "Riallineamento del rilievo. Inquadra un’area già scansionata."
+            refreshCaptureButton()
+            beginLiDARWhenReady(after: previousTimestamp)
+            return
+        }
+        guard let frame = worldSession.currentFrame, case .normal = frame.camera.trackingState else {
+            waitingForTracking = true
+            prompt.text = "Attendo il tracciamento. Inquadra una parete con dettagli."
+            refreshCaptureButton()
+            beginLiDARWhenReady()
+            return
+        }
         active = true
         prompt.text = recordVideos ? "Video e mesh LiDAR in corso. Riprendi gli oggetti da più lati."
             : "Scansione LiDAR in corso. Riprendi gli oggetti da più lati."
@@ -1711,7 +1747,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
 
     private func finishLiDAR() {
         guard active, let lidar else { return }
-        if let frame = worldSession.currentFrame { updateMesh(from: frame) }
+        if let frame = worldSession.currentFrame, case .normal = frame.camera.trackingState { updateMesh(from: frame) }
         active = false
         processing = true
         stopVideoTimer()
@@ -1725,8 +1761,14 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard active, let frame = source.currentFrame,
               frame.timestamp > (firstVideoTimestamp ?? -.infinity) else { return }
         video?.append(frame)
-        if lidar != nil, frame.timestamp - lastProgressUpdate >= 1 {
-            updateMesh(from: frame)
+        if lidar != nil, frame.timestamp - lastProgressUpdate >= 1.5 {
+            if case .normal = frame.camera.trackingState { updateMesh(from: frame) }
+            else {
+                lastProgressUpdate = frame.timestamp
+                prompt.text = "Tracciamento limitato. Inquadra una parete con dettagli e muovi lentamente l’iPhone."
+                drawSoffitProfiles(frame)
+                return
+            }
             lastProgressUpdate = frame.timestamp
             let isUltraWide = source.configuration?.videoFormat.captureDeviceType == .builtInUltraWideCamera
             let lens = isUltraWide ? "0,5× · " : (useUltraWide ? "1× (0,5× LiDAR non disponibile) · " : "1× · ")
@@ -1739,12 +1781,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             }
         }
         if lidar != nil { drawSoffitProfiles(frame) }
-        if lidar != nil, frame.timestamp - textureTimestamp >= 0.50,
+        if lidar != nil, frame.timestamp - textureTimestamp >= 0.75,
            case .normal = frame.camera.trackingState,
            let sample = SurveyTextureFrame(frame: frame, context: textureContext) {
             textureTimestamp = frame.timestamp
             samplesSeen += 1
-            if textureFrames.count < 64 {
+            if textureFrames.count < 36 {
                 textureFrames.append(sample)
             } else {
                 let slot = Int.random(in: 0..<samplesSeen)
@@ -1842,7 +1884,17 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     func captureView(shouldPresent roomDataForProcessing: CapturedRoomData, error: Error?) -> Bool {
         guard !completed, active || processing else { return false }
         if let error {
-            reportCaptureError(error.localizedDescription)
+            if (error as? RoomCaptureSession.CaptureError) == .worldTrackingFailure
+                || (error as? ARError)?.code == .worldTrackingFailed
+                || error.localizedDescription.localizedCaseInsensitiveContains("world tracking") {
+                needsTrackingRecovery = true
+                let message = !scanned.isEmpty && lastWorldMap == nil
+                    ? "Tracciamento perso. Usa Verifica pianta del piano per conservare i locali già acquisiti."
+                    : "Tracciamento perso. Tocca Avvia scansione LiDAR per riprovare."
+                reportCaptureError(message)
+            } else {
+                reportCaptureError(error.localizedDescription)
+            }
             return false
         }
         if active, let frame = worldSession.currentFrame { updateMesh(from: frame) }
@@ -1862,7 +1914,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                 let anchors = self.meshAnchors
                 self.meshAnchors.removeAll(keepingCapacity: true)
                 if #available(iOS 17.0, *), var mesh = SurveyMeshCapture.make(anchors: anchors, room: room, walls: draft.walls,
-                    frames: samples, ceiling: self.liveSoffits.ceiling) {
+                    frames: samples, soffits: self.liveSoffits) {
                     mesh.colorFrameCount = samples.count
                     let step = max(1, (samples.count + 5) / 6)
                     mesh.referenceFrames = stride(from: 0, to: samples.count, by: step).compactMap { index in
@@ -2048,7 +2100,11 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private func reportCaptureError(_ message: String) {
         active = false
         processing = false
+        waitingForTracking = false
         stopVideoTimer()
+        liveSoffits = .empty
+        meshAnchors.removeAll(keepingCapacity: true)
+        textureFrames.removeAll(keepingCapacity: true)
         video?.cancel()
         video = nil
         prompt.text = message
@@ -2060,7 +2116,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         let start = guided == nil ? "Avvia scansione LiDAR" : (recordVideos ? "Inizia ripresa del locale" : "Inizia rilievo del locale")
         let activeTitle = guided != nil ? finish : "Termina scansione"
         captureButton?.setTitle(active ? activeTitle : start, for: .normal)
-        captureButton?.isEnabled = started && (lidar != nil || guided != nil) && !processing && !completed &&
+        captureButton?.isEnabled = started && (lidar != nil || guided != nil) && !processing && !waitingForTracking && !completed &&
             AVCaptureDevice.authorizationStatus(for: .video) == .authorized
     }
 
@@ -2271,6 +2327,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             guard let self else { return }
             let entered = dialog?.textFields?.first?.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             self.scanned.append((entered.isEmpty ? "Locale \(self.scanned.count + 1)" : entered, room, capture, video))
+            if capture != nil {
+                self.worldSession.getCurrentWorldMap { [weak self] map, _ in
+                    guard let map else { return }
+                    DispatchQueue.main.async { self?.lastWorldMap = map }
+                }
+            }
             self.planFloorY = self.planFloorY ?? elevation
             self.clearGuide()
             self.processing = false
@@ -2835,8 +2897,8 @@ private enum SurveyMeshCapture {
     }
 
     static func make(anchors: [ARMeshAnchor], room: CapturedRoom,
-                     walls: [SurveyWall], frames: [SurveyTextureFrame], ceiling: Float?) -> SurveyMesh? {
-        guard !anchors.isEmpty, let region = SurveyMeshRegion(room: room, walls: walls, ceiling: ceiling) else { return nil }
+                     walls: [SurveyWall], frames: [SurveyTextureFrame], soffits: SurveyLiveSoffits.Result) -> SurveyMesh? {
+        guard !anchors.isEmpty, let region = SurveyMeshRegion(room: room, walls: walls, ceiling: soffits.ceiling) else { return nil }
         let objects = room.objects.map {
             ObjectBounds(id: $0.identifier, inverse: $0.transform.inverse,
                          half: $0.dimensions / 2 + SIMD3<Float>(repeating: 0.10))
@@ -2873,7 +2935,7 @@ private enum SurveyMeshCapture {
                 let normal = simd_normalize(cross)
                 let midpoint = (points[0] + points[1] + points[2]) / 3
                 let kind = group(classification(of: face, in: geometry), point: midpoint, normal: normal,
-                                 region: region, objects: objects)
+                                 region: region, objects: objects, soffits: soffits)
                 for i in 0..<3 {
                     let measured = vector(at: ids[i], in: geometry.normals, transform: anchor.transform, w: 0)
                     let direction = measured.flatMap { simd_length_squared($0) > 0.01 ? simd_normalize($0) : nil } ?? normal
@@ -2920,8 +2982,9 @@ private enum SurveyMeshCapture {
             .map { $0.transform.columns.3.y }.filter { $0 > minimum && $0 < minimum + 5 }
         let ceiling = [ceilings.max(), previousCeiling].compactMap { $0 }.max()
         var samples: [SurveyLiveSoffits.Sample] = []
+        var risers: [SurveyLiveSoffits.Riser] = []
         var patches: [(UUID, [Triangle])] = []
-        let faceLimit = 16_000
+        let faceLimit = 12_000
         let totalFaces = anchors.reduce(0) { $0 + $1.geometry.faces.count }
         let step = max(1, (totalFaces + faceLimit - 1) / faceLimit)
         for (index, anchor) in anchors.enumerated() {
@@ -2948,13 +3011,17 @@ private enum SurveyMeshCapture {
                 let triangle = Triangle(a: a, b: b, c: c, kind: kind, flat: flat)
                 triangles.append(triangle)
                 let center = triangle.center
-                if flat && center.y >= minimum && (kind == .none || kind == .ceiling || kind == .wall) {
-                    samples.append(.init(point: center, area: length * 0.5 * Float(step)))
+                if center.y >= minimum && (kind == .none || kind == .ceiling || kind == .wall) {
+                    if flat {
+                        samples.append(.init(point: center, area: length * 0.5 * Float(step)))
+                    } else if abs(cross.y) < length * 0.42 {
+                        risers.append(.init(center: center, bottom: min(a.y, b.y, c.y), top: max(a.y, b.y, c.y)))
+                    }
                 }
             }
             if !triangles.isEmpty { patches.append((anchor.identifier, triangles)) }
         }
-        let soffits = SurveyLiveSoffits.detect(samples, minimumHeight: minimum, ceiling: ceiling)
+        let soffits = SurveyLiveSoffits.detect(samples, risers: risers, minimumHeight: minimum, ceiling: ceiling)
         let meshes = patches.compactMap { id, triangles -> LiveRoomPreview.Mesh? in
             var surfaces: [SCNVector3] = [], furniture: [SCNVector3] = []
             for triangle in triangles {
@@ -3038,21 +3105,14 @@ private enum SurveyMeshCapture {
     }
 
     private static func group(_ classification: ARMeshClassification, point: SIMD3<Float>, normal: SIMD3<Float>,
-                              region: SurveyMeshRegion, objects: [ObjectBounds]) -> Group {
+                              region: SurveyMeshRegion, objects: [ObjectBounds], soffits: SurveyLiveSoffits.Result) -> Group {
+        if abs(normal.y) > 0.85, soffits.containsUnderside(point),
+           classification == .none || classification == .ceiling || classification == .wall {
+            return Group(surface: .soffit, objectID: nil)
+        }
         switch classification {
-        case .ceiling where abs(normal.y) > 0.72 && point.y > region.floor + 1.8:
-            return Group(surface: point.y < region.top - 0.095 ? .soffit : .ceiling, objectID: nil)
-        case .wall:
-            if abs(normal.y) >= 0.94,
-               point.y > max(region.floor + 1.80, region.top - 1.15),
-               point.y < region.top - 0.095 {
-                return Group(surface: .soffit, objectID: nil)
-            }
-            if point.y > max(region.floor + 2.05, region.top - 0.70),
-               point.y < region.top - 0.06, !region.nearWall(point, tolerance: 0.22) {
-                return Group(surface: .soffit, objectID: nil)
-            }
-            return Group(surface: .shell, objectID: nil)
+        case .ceiling: return Group(surface: .ceiling, objectID: nil)
+        case .wall: return Group(surface: .shell, objectID: nil)
         case .window: return Group(surface: .window, objectID: nil)
         case .door: return Group(surface: .door, objectID: nil)
         case .floor: return Group(surface: .shell, objectID: nil)
@@ -3070,10 +3130,6 @@ private enum SurveyMeshCapture {
         }
         if best != nil || classification == .seat || classification == .table {
             return Group(surface: .furniture, objectID: best?.0)
-        }
-        if point.y > max(region.floor + 1.80, region.top - 1.15),
-           point.y < region.top - 0.09, abs(normal.y) > 0.72 {
-            return Group(surface: .soffit, objectID: nil)
         }
         return Group(surface: .shell, objectID: nil)
     }
