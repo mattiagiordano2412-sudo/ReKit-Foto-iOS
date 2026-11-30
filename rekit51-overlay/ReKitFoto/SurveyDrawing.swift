@@ -572,10 +572,11 @@ enum SurveyLiveSoffits {
         let edges: [Edge]
         let cells: [[SIMD3<Float>]]
         let junctions: [Edge]
+        let volumes: [SurveySoffit]
         fileprivate let undersideLevels: [Cell: [Float]]
         fileprivate let riserFaces: [Cell: [RiserFace]]
         fileprivate let angle: Float
-        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], junctions: [],
+        static let empty = Self(ceiling: nil, profiles: 0, edges: [], cells: [], junctions: [], volumes: [],
                                 undersideLevels: [:], riserFaces: [:], angle: 0)
 
         func containsRiser(_ point: SIMD3<Float>, normal: SIMD3<Float>) -> Bool {
@@ -651,6 +652,7 @@ enum SurveyLiveSoffits {
         var edges: [Edge] = []
         var faces: [[SIMD3<Float>]] = []
         var junctions: [Edge] = []
+        var volumes: [SurveySoffit] = []
         var undersideLevels: [Cell: [Float]] = [:]
         var riserFaces: [Cell: [RiserFace]] = [:]
         var profiles = 0
@@ -658,14 +660,15 @@ enum SurveyLiveSoffits {
 
         // Seed each layer from its densest height band, joining samples across bin boundaries.
         while let seed = Dictionary(grouping: remaining, by: { Int(($0.point.y / verticalStep).rounded()) })
-            .max(by: { $0.value.count < $1.value.count }) {
+            .max(by: { ($0.value.count, $0.key) < ($1.value.count, $1.key) }) {
             let level = Float(seed.key) * verticalStep
             let band = remaining.filter { abs($0.point.y - level) <= 0.048 }
             remaining.removeAll { abs($0.point.y - level) <= 0.048 }
             let cells = Dictionary(grouping: band, by: { cell(at: $0.point) })
             var unseen = Set(cells.keys)
             let sides = [(1, 0), (0, 1), (-1, 0), (0, -1)]
-            while let first = unseen.popFirst() {
+            for first in cells.keys.sorted(by: { ($0.x, $0.z) < ($1.x, $1.z) })
+                where unseen.remove(first) != nil {
                 var component = [first]
                 var cursor = 0
                 while cursor < component.count {
@@ -721,6 +724,11 @@ enum SurveyLiveSoffits {
                         (-2...2).contains { dz in confirmed[Cell(x: cell.x + dx, z: cell.z + dz)] != nil }
                     }
                 })
+                let heights = confirmed.values.flatMap { $0.values.map(\.ceiling) }.sorted()
+                if let volume = volume(for: visible, bottom: y, top: heights[heights.count / 2],
+                                       angle: angle, level: seed.key, first: first) {
+                    volumes.append(volume)
+                }
                 profiles += 1
                 for cell in component where visible.contains(cell) {
                     undersideLevels[cell, default: []].append(y)
@@ -757,7 +765,38 @@ enum SurveyLiveSoffits {
                      cells: faces.map { $0.map { rotated($0, by: angle) } },
                      junctions: mergeJunctions(junctions).map { Edge(start: rotated($0.start, by: angle),
                                                                     end: rotated($0.end, by: angle)) },
-                     undersideLevels: undersideLevels, riserFaces: riserFaces, angle: angle)
+                     volumes: volumes, undersideLevels: undersideLevels, riserFaces: riserFaces, angle: angle)
+    }
+
+    private static func volume(for occupied: Set<Cell>, bottom: Float, top: Float, angle: Float,
+                               level: Int, first: Cell) -> SurveySoffit? {
+        guard top - bottom >= 0.045, occupied.count >= 2,
+              let x0 = occupied.map(\.x).min(), let x1 = occupied.map(\.x).max(),
+              let z0 = occupied.map(\.z).min(), let z1 = occupied.map(\.z).max() else { return nil }
+        func piece(_ left: Int, _ right: Int, _ front: Int, _ back: Int) -> SurveySoffit.FootprintPiece {
+            let x = Float(left + right + 1) * horizontalStep / 2
+            let z = Float(front + back + 1) * horizontalStep / 2
+            let center = rotated(SIMD3(x, 0, z), by: angle)
+            return .init(center: .init(x: Double(center.x), z: Double(center.z)),
+                         width: Double(right - left + 1) * Double(horizontalStep),
+                         depth: Double(back - front + 1) * Double(horizontalStep))
+        }
+
+        let bounds = piece(x0, x1, z0, z1)
+        var available = occupied
+        var pieces: [SurveySoffit.FootprintPiece] = []
+        for cell in occupied.sorted(by: { ($0.z, $0.x) < ($1.z, $1.x) }) where available.contains(cell) {
+            var right = cell.x, back = cell.z
+            while available.contains(Cell(x: right + 1, z: cell.z)) { right += 1 }
+            while (cell.x...right).allSatisfy({ available.contains(Cell(x: $0, z: back + 1)) }) { back += 1 }
+            for z in cell.z...back {
+                for x in cell.x...right { available.remove(Cell(x: x, z: z)) }
+            }
+            pieces.append(piece(cell.x, right, cell.z, back))
+        }
+        return SurveySoffit(id: "0:scan:\(level):\(first.x):\(first.z)", room: 0,
+                            center: bounds.center, width: bounds.width, depth: bounds.depth,
+                            angle: Double(angle), top: Double(top), bottom: Double(bottom), pieces: pieces)
     }
 
     private static func mergeJunctions(_ edges: [Edge]) -> [Edge] {
@@ -799,7 +838,7 @@ enum SurveyLiveSoffits {
     }
 }
 
-struct SurveySoffit: Identifiable {
+struct SurveySoffit: Codable, Identifiable {
     let id: String
     let room: Int
     let center: SurveyPoint
@@ -810,7 +849,7 @@ struct SurveySoffit: Identifiable {
     var bottom: Double
     var pieces: [FootprintPiece] = []
 
-    struct FootprintPiece {
+    struct FootprintPiece: Codable {
         let center: SurveyPoint
         let width: Double
         let depth: Double
@@ -841,6 +880,7 @@ struct SurveyMesh: Codable {
     var roomIndex: Int
     var parts: [Part]
     var soffitAxis: SurveyWall?
+    var soffitVolumes: [SurveySoffit]?
 
     enum Surface: String, Codable, Hashable {
         case shell, furniture, ceiling, soffit, window, door
@@ -943,6 +983,19 @@ struct SurveyMesh: Codable {
             }
             let a = point(axis.x1, axis.z1), b = point(axis.x2, axis.z2)
             mesh.soffitAxis = .init(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+        }
+        mesh.soffitVolumes = soffitVolumes?.map { volume in
+            func point(_ p: SurveyPoint) -> SurveyPoint {
+                let x = p.x - from.0, z = p.z - from.2
+                return .init(x: (x * cos(angle) - z * sin(angle)) * scale + to.0,
+                             z: (x * sin(angle) + z * cos(angle)) * scale + to.2)
+            }
+            let pieces = volume.pieces.map {
+                SurveySoffit.FootprintPiece(center: point($0.center), width: $0.width * scale, depth: $0.depth * scale)
+            }
+            return SurveySoffit(id: volume.id, room: volume.room, center: point(volume.center),
+                width: volume.width * scale, depth: volume.depth * scale, angle: volume.angle + angle,
+                top: (volume.top - from.1) * scale + to.1, bottom: (volume.bottom - from.1) * scale + to.1, pieces: pieces)
         }
         for i in mesh.parts.indices where mesh.parts[i].valid {
             var vertices = Part.floats(mesh.parts[i].vertices)
@@ -1080,6 +1133,16 @@ struct SurveyRecord: Codable, Identifiable {
             }
             guard let axisIndex = indices.max(by: { walls[$0].length < walls[$1].length }) else { return [] }
             let roomMeshes = byRoom[roomIndex] ?? []
+            let measured = roomMeshes.compactMap(\.soffitVolumes)
+            if !measured.isEmpty {
+                return measured.flatMap { $0 }.map { volume in
+                    let source = volume.id.split(separator: ":", maxSplits: 1)
+                    let id = "\(roomIndex):\(source.last ?? "scan")"
+                    return SurveySoffit(id: id, room: roomIndex, center: volume.center, width: volume.width,
+                        depth: volume.depth, angle: volume.angle, top: volume.top,
+                        bottom: min(volume.top - 0.03, max(0, soffitHeights?[id] ?? volume.bottom)), pieces: volume.pieces)
+                }
+            }
             let axis = roomMeshes.compactMap(\.soffitAxis).first ?? walls[axisIndex]
             let angle = atan2(axis.z2 - axis.z1, axis.x2 - axis.x1)
             let c = cos(angle), s = sin(angle)

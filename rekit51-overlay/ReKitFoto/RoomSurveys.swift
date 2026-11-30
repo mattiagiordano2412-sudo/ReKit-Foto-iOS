@@ -1157,6 +1157,44 @@ private final class SurveyWideVideoController: UIViewController, AVCaptureFileOu
     }
 }
 
+private struct SurveyScannedRooms: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var selected: Set<UUID> = []
+    @State private var confirmDeletion = false
+    let entries: [(id: UUID, name: String)]
+    let remove: (Set<UUID>) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(entries.indices, id: \.self) { index in
+                    let entry = entries[index]
+                    Button {
+                        if selected.contains(entry.id) { selected.remove(entry.id) }
+                        else { selected.insert(entry.id) }
+                    } label: {
+                        Label(entry.name, systemImage: selected.contains(entry.id) ? "checkmark.circle.fill" : "circle")
+                    }
+                    .accessibilityAddTraits(selected.contains(entry.id) ? .isSelected : [])
+                }
+            }
+            .navigationTitle("Locali scansionati")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Elimina", role: .destructive) { confirmDeletion = true }.disabled(selected.isEmpty)
+                }
+            }
+            .confirmationDialog("Eliminare i locali selezionati?", isPresented: $confirmDeletion, titleVisibility: .visible) {
+                Button("Elimina \(selected.count) locali", role: .destructive) {
+                    remove(selected)
+                    dismiss()
+                }
+            }
+        }
+    }
+}
+
 private struct NativeRoomScanner: UIViewControllerRepresentable {
     let firstRoomName: String
     let recordVideos: Bool
@@ -1408,6 +1446,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private let soffitHatchMask = CAShapeLayer()
     private var captureControls: UIStackView?
     private var liveSoffits = SurveyLiveSoffits.Result.empty
+    private var capturedSoffits = SurveyLiveSoffits.Result.empty
     private let recordingFolder = FileManager.default.temporaryDirectory
         .appendingPathComponent("ReKit-LiDAR-" + UUID().uuidString, isDirectory: true)
     private var video: LiDARVideoRecorder?
@@ -1615,7 +1654,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         }
         let closing: [ (String, () -> Void) ] = [
             ("Verifica pianta del piano", { [weak self] in self?.finishFloor() }),
-            ("Rimuovi ultimo locale", { [weak self] in self?.removeLastRoom() })]
+            ("Gestisci locali", { [weak self] in self?.manageScannedRooms() })]
         let exit: (String, () -> Void) = ("Esci", { [weak self] in self?.stop(); self?.cancelled() })
         if automatic { addRow(closing + [exit]) }
         else {
@@ -1728,6 +1767,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         textureFrames.removeAll(keepingCapacity: true)
         meshAnchors.removeAll(keepingCapacity: true)
         liveSoffits = .empty
+        capturedSoffits = .empty
         textureTimestamp = -.infinity
         samplesSeen = 0
         lastProgressUpdate = -.infinity
@@ -1805,6 +1845,11 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         if #available(iOS 17.0, *) {
             liveSoffits = SurveyMeshCapture.liveSoffits(anchors: captured, planes: planes,
                 cameraHeight: frame.camera.transform.columns.3.y, previousCeiling: liveSoffits.ceiling)
+            if liveSoffits.volumes.count > capturedSoffits.volumes.count
+                || (liveSoffits.volumes.count == capturedSoffits.volumes.count
+                    && liveSoffits.cells.count >= capturedSoffits.cells.count) {
+                capturedSoffits = liveSoffits
+            }
         }
     }
 
@@ -1932,7 +1977,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                 let anchors = self.meshAnchors
                 self.meshAnchors.removeAll(keepingCapacity: true)
                 if #available(iOS 17.0, *), var mesh = SurveyMeshCapture.make(anchors: anchors, room: room, walls: draft.walls,
-                    frames: samples, soffits: self.liveSoffits) {
+                    frames: samples, soffits: self.capturedSoffits) {
                     mesh.colorFrameCount = samples.count
                     let step = max(1, (samples.count + 5) / 6)
                     mesh.referenceFrames = stride(from: 0, to: samples.count, by: step).compactMap { index in
@@ -2316,8 +2361,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             if let mesh = room.meshes?.first {
                 let vertices = mesh.parts.reduce(0) { $0 + $1.vertexCount }
                 details.append("Mesh LiDAR: \(vertices.formatted()) vertici, \(mesh.triangleCount.formatted()) triangoli")
-                if mesh.parts.contains(where: { $0.surface == .soffit }) {
-                    details.append("Controsoffitto o veletta rilevati.")
+                if let count = mesh.soffitVolumes?.count, count > 0 {
+                    details.append("Volumi di velette e controsoffitti: \(count).")
                 }
                 if let count = mesh.colorFrameCount { details.append("Fotogrammi colore: \(count)") }
             } else {
@@ -2360,10 +2405,30 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         present(dialog, animated: true)
     }
 
-    private func removeLastRoom() {
-        guard !processing, !active, let removed = scanned.popLast() else { return }
-        if let clip = removed.video { try? FileManager.default.removeItem(at: clip) }
-        if scanned.isEmpty { planFloorY = nil }
+    private func manageScannedRooms() {
+        guard !processing, !active else {
+            prompt.text = "Termina la scansione corrente per gestire i locali acquisiti."
+            return
+        }
+        guard !scanned.isEmpty else { prompt.text = "Nessun locale acquisito."; return }
+        let entries = scanned.map { (id: $0.draft.id, name: $0.name) }
+        let controller = UIHostingController(rootView: SurveyScannedRooms(entries: entries) { [weak self] selected in
+            self?.removeScannedRooms(selected)
+        })
+        controller.modalPresentationStyle = .formSheet
+        present(controller, animated: true)
+    }
+
+    private func removeScannedRooms(_ ids: Set<UUID>) {
+        guard !processing, !active else { return }
+        for item in scanned where ids.contains(item.draft.id) {
+            if let clip = item.video { try? FileManager.default.removeItem(at: clip) }
+        }
+        scanned.removeAll { ids.contains($0.draft.id) }
+        if scanned.isEmpty {
+            planFloorY = nil
+            lastWorldMap = nil
+        }
         redrawGuide()
         prompt.text = "\(scanned.count) locali nella pianta."
     }
@@ -2800,8 +2865,15 @@ private enum SurveyMeshCapture {
                                 normals: value.normals, colors: value.colors, indices: value.indices)
             }
         }
-        return parts.isEmpty ? nil : SurveyMesh(roomIndex: 0, parts: parts,
-            soffitAxis: walls.max(by: { $0.length < $1.length }))
+        let volumes = soffits.volumes.filter { volume in
+            volume.footprints.contains { footprint in
+                footprint.contains {
+                    region.contains(SIMD3(Float($0.x), Float(volume.bottom), Float($0.z)))
+                }
+            }
+        }
+        return parts.isEmpty && volumes.isEmpty ? nil : SurveyMesh(roomIndex: 0, parts: parts,
+            soffitAxis: walls.max(by: { $0.length < $1.length }), soffitVolumes: volumes.isEmpty ? nil : volumes)
     }
 
     private static func vector(at index: Int, in source: ARGeometrySource, transform: simd_float4x4,

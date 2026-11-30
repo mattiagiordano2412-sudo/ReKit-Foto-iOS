@@ -133,6 +133,14 @@ import Foundation
         }, minimumHeight: 1.75, ceiling: nil, angle: .pi / 2)
         precondition(rotatedSoffit.profiles == 1 && rotatedSoffit.containsUnderside(SIMD3(-1.35, 2.47, 0.25)))
         precondition(rotatedSoffit.containsRiser(SIMD3(-1.29, 2.56, 0.25), normal: SIMD3(-1, 0, 0)))
+        precondition(live.volumes.count == 1 && !live.volumes[0].footprints.isEmpty)
+        var measuredSoffitRecord = roomFromSketch
+        let capturedOnly = SurveyMesh(roomIndex: 0, parts: [], soffitVolumes: live.volumes)
+        measuredSoffitRecord.meshes = [capturedOnly.transformed(from: (0, 0.10, 0), to: (0.5, 0, 0))]
+        let roundTrippedSoffits = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(measuredSoffitRecord))
+        let persistedVolume = roundTrippedSoffits.soffits().first!
+        precondition(abs(persistedVolume.bottom - 2.37) < 0.01 && abs(persistedVolume.top - 2.70) < 0.01)
+        precondition(abs(persistedVolume.center.x - live.volumes[0].center.x - 0.5) < 0.001)
         let glazingPoints: [SurveyPoint] = [.init(x: 0.4, z: 0.6), .init(x: 1.8, z: 0.6),
             .init(x: 1.8, z: 1.7), .init(x: 1.3, z: 2.1), .init(x: 0.4, z: 1.8)]
         let glazing = try SurveyOpeningProfile.make(glazingPoints, kind: .fixed, wall: 0, width: 4, ceiling: 2.7)
