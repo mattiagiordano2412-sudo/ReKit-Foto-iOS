@@ -400,9 +400,18 @@ struct SurveyPlanEditor: View {
                      selectableOpenings: typed, activeOpening: activeOpening,
                      offsetPicked: { right in if dragMode != .pan { offsetFromEnd = right; offsetFocus = right } },
                      wallQuotes: wallQuotes, wallQuotePicked: openWallQuote,
-                     openingWidthPicked: { if dragMode != .pan { opening = $0 } })
+                     openingWidthPicked: { if dragMode != .pan { opening = $0 } },
+                     dimensionOffsets: record.dimensionOffsets ?? [:],
+                     dimensionMoved: dragMode == .dimensions ? moveDimension : nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .accessibilityElement(children: .contain).accessibilityIdentifier("surveyEditorCanvas")
+    }
+
+    private func moveDimension(_ key: String, _ offset: Double) {
+        update(clearMerged: false) {
+            if $0.dimensionOffsets == nil { $0.dimensionOffsets = [:] }
+            $0.dimensionOffsets?[key] = offset
+        }
     }
 
     private var wallQuotes: [SurveyWallQuote] {

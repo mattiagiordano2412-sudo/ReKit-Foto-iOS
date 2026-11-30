@@ -1104,6 +1104,7 @@ struct SurveyRecord: Codable, Identifiable {
     var editedWallHeights: [Int: Double]?
     var sectionHeight: Double?
     var showFullHeight: Bool?
+    var dimensionOffsets: [String: Double]?
 
     func wallDepth(_ index: Int) -> Double {
         if let value = wallThicknesses?[index], (0.02...2).contains(value) { return value }
@@ -1349,12 +1350,24 @@ struct SurveyRecord: Codable, Identifiable {
                 SurveyNote(roomIndex: note.roomIndex.map { $0 + roomShift }, text: note.text)
             }
         }
+        var identifiers: [String: String] = [:]
         result.specifiedOpenings = (specifiedOpenings ?? []) + (source.specifiedOpenings ?? []).map { opening in
             var moved = opening
             moved.id = UUID()
+            identifiers[opening.id.uuidString] = moved.id.uuidString
             moved.wallIndex += wallShift
             return moved
         }
+        var quoteOffsets = dimensionOffsets ?? [:]
+        for (key, value) in source.dimensionOffsets ?? [:] {
+            let parts = key.split(separator: ":", maxSplits: 2).map(String.init)
+            if parts.count == 2, parts[0] == "wall", let index = Int(parts[1]), source.walls.indices.contains(index) {
+                quoteOffsets["wall:\(index + wallShift)"] = value
+            } else if parts.count == 3, let id = identifiers[parts[1]] {
+                quoteOffsets["\(parts[0]):\(id):\(parts[2])"] = value
+            }
+        }
+        result.dimensionOffsets = quoteOffsets.isEmpty ? nil : quoteOffsets
         if let areaM2, let extra = source.areaM2 { result.areaM2 = areaM2 + extra }
         else { result.areaM2 = nil }
         if includeVideos { result.videos = (videos ?? []) + (source.videos ?? []) }

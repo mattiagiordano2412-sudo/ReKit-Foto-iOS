@@ -473,6 +473,9 @@ struct SurveyCanvas: View {
     var wallQuotes: [SurveyWallQuote] = []
     var wallQuotePicked: ((SurveyWallQuote) -> Void)?
     var openingWidthPicked: ((SurveyOpening) -> Void)?
+    var dimensionOffsets: [String: Double] = [:]
+    var dimensionMoved: ((String, Double) -> Void)?
+    @State private var dimensionDrag: (key: String, direction: CGVector)?
     @State private var drag: CGSize = .zero
     @State private var pan: CGSize = .zero
     @State private var scale = 1.0
@@ -589,7 +592,7 @@ struct SurveyCanvas: View {
                 for (index, wall) in walls.enumerated() where showDimensions {
                     if index != reference && walls.count > 12 && wall.length * projection.scale < 54 { continue }
                     let a = point(wall.x1, wall.z1), b = point(wall.x2, wall.z2)
-                    guard let line = Self.dimensionLine(a, b, outside: projection.center) else { continue }
+                    guard let line = wallDimension(index, projection: projection) else { continue }
                     let color: Color = .black
                     SurveyDimension.draw(context, a: a, b: b, offset: line.offset,
                                          label: Self.measure(wall.length), color: color)
@@ -665,6 +668,9 @@ struct SurveyCanvas: View {
         if state == .began {
             guard let projection = fit(size) else { return }
             dragOrigin = start
+            dimensionDrag = fingers == 1 && dimensionMoved != nil
+                ? dimensionHandle(at: start, projection: projection) : nil
+            if dimensionDrag != nil { return }
             let hit = fingers == 1 ? target(at: start, projection: projection, forDrag: true) : nil
             dragTarget = hit.flatMap { dragAllowed?($0) == true ? $0 : nil }
             if case .room(let index)? = dragTarget { movingRoom = index; targetPicked?(.room(index)) }
@@ -674,10 +680,14 @@ struct SurveyCanvas: View {
         drag = CGSize(width: translation.x, height: translation.y)
         guard state == .ended || state == .cancelled || state == .failed else { return }
         let origin = dragOrigin ?? start
-        let target = dragTarget, shouldPan = panning
-        drag = .zero; dragTarget = nil; movingRoom = nil; dragOrigin = nil; panning = false
+        let target = dragTarget, shouldPan = panning, dimension = dimensionDrag
+        drag = .zero; dragTarget = nil; movingRoom = nil; dragOrigin = nil; panning = false; dimensionDrag = nil
         guard state == .ended else { return }
-        if shouldPan {
+        if let dimension, let projection = fit(size) {
+            let delta = (translation.x * dimension.direction.dx + translation.y * dimension.direction.dy) / projection.scale
+            let offset = max(-100, min(100, (dimensionOffsets[dimension.key] ?? 0) + delta))
+            if abs(delta) > 0.001 { dimensionMoved?(dimension.key, offset) }
+        } else if shouldPan {
             pan.width += translation.x; pan.height += translation.y
         } else if let target, let projection = fit(size) {
             let a = projection.world(origin)
@@ -724,7 +734,7 @@ struct SurveyCanvas: View {
                 candidates.append((.wall(index), wallGap))
             }
             if showDimensions, index == reference || walls.count <= 12 || edge.length * projection.scale >= 54,
-               let label = Self.dimensionLine(a, b, outside: projection.center)?.label {
+               let label = wallDimension(index, projection: projection)?.label {
                 let distance = hypot(label.x - location.x, label.y - location.y)
                 if distance < 19 { candidates.append((.dimension(index), distance)) }
             }
@@ -787,6 +797,58 @@ struct SurveyCanvas: View {
         return projection.point(line.x1 + (line.x2 - line.x1) * t, line.z1 + (line.z2 - line.z1) * t)
     }
 
+    private func wallDimension(_ index: Int, projection: Projection) -> (offset: CGVector, label: CGPoint)? {
+        let wall = walls[index]
+        let a = projection.point(wall.x1, wall.z1), b = projection.point(wall.x2, wall.z2)
+        guard let base = Self.dimensionLine(a, b, outside: projection.center) else { return nil }
+        let offset = positionOffset(base.offset, key: "wall:\(index)", projection: projection)
+        return (offset, CGPoint(x: (a.x + b.x) / 2 + offset.dx, y: (a.y + b.y) / 2 + offset.dy))
+    }
+
+    private func openingDimensionKey(_ entry: SurveyOpening, index: Int) -> String {
+        "opening:\(entry.id.uuidString):\(index)"
+    }
+
+    private func positionOffset(_ base: CGVector, key: String, projection: Projection) -> CGVector {
+        let length = hypot(base.dx, base.dy)
+        guard length > 0 else { return base }
+        let dx = base.dx / length, dy = base.dy / length
+        let active = dimensionDrag?.key == key ? drag.width * dx + drag.height * dy : 0
+        let value = length + (dimensionOffsets[key] ?? 0) * projection.scale + active
+        let gap = abs(value) < 9 ? (value < 0 ? -9.0 : 9.0) : value
+        return CGVector(dx: dx * gap, dy: dy * gap)
+    }
+
+    private func dimensionHandle(at location: CGPoint, projection: Projection) -> (key: String, direction: CGVector)? {
+        guard showDimensions else { return nil }
+        var candidates: [(key: String, direction: CGVector, distance: CGFloat)] = []
+        func add(_ key: String, normal: CGVector, label: CGPoint) {
+            let distance = hypot(label.x - location.x, label.y - location.y)
+            let length = hypot(normal.dx, normal.dy)
+            if distance < 19, length > 0 {
+                candidates.append((key, CGVector(dx: normal.dx / length, dy: normal.dy / length), distance))
+            }
+        }
+        for (index, wall) in walls.enumerated() {
+            guard index == reference || walls.count <= 12 || wall.length * projection.scale >= 54,
+                  let display = wallDimension(index, projection: projection),
+                  let base = Self.dimensionLine(projection.point(wall.x1, wall.z1), projection.point(wall.x2, wall.z2),
+                                                outside: projection.center) else { continue }
+            add("wall:\(index)", normal: base.offset, label: display.label)
+        }
+        if let entry = activeOpening, walls.indices.contains(entry.wallIndex) {
+            let wall = walls[entry.wallIndex]
+            if let base = Self.dimensionLine(projection.point(wall.x1, wall.z1), projection.point(wall.x2, wall.z2),
+                                             outside: projection.center) {
+                for (index, line) in openingDimensions(entry, projection: projection).enumerated() {
+                    let label = CGPoint(x: (line.a.x + line.b.x) / 2 + line.offset.dx, y: (line.a.y + line.b.y) / 2 + line.offset.dy)
+                    add(openingDimensionKey(entry, index: index), normal: base.offset, label: label)
+                }
+            }
+        }
+        return candidates.min { $0.distance < $1.distance }.map { ($0.key, $0.direction) }
+    }
+
     private func openingDimensions(_ entry: SurveyOpening, projection: Projection)
         -> [(a: CGPoint, b: CGPoint, offset: CGVector, meters: Double)] {
         guard let cut = entry.symbol(in: walls)?.cut else { return [] }
@@ -794,9 +856,13 @@ struct SurveyCanvas: View {
         let a = projection.point(wall.x1, wall.z1), b = projection.point(wall.x2, wall.z2)
         let x = projection.point(cut.x1, cut.z1), y = projection.point(cut.x2, cut.z2)
         guard let outer = Self.dimensionLine(a, b, outside: projection.center) else { return [] }
-        let offset = CGVector(dx: outer.offset.dx * 2, dy: outer.offset.dy * 2)
-        return [(a, x, offset, entry.offset), (x, y, offset, entry.width),
-                (y, b, offset, max(0, wall.length - entry.offset - entry.width))]
+        let base = CGVector(dx: outer.offset.dx * 2, dy: outer.offset.dy * 2)
+        let segments = [(a, x, entry.offset), (x, y, entry.width),
+                        (y, b, max(0, wall.length - entry.offset - entry.width))]
+        return segments.enumerated().map { index, segment in
+            (segment.0, segment.1, positionOffset(base, key: openingDimensionKey(entry, index: index),
+                                                 projection: projection), segment.2)
+        }
     }
 
     private func drawOpeningDimensions(_ entry: SurveyOpening, _ context: GraphicsContext, projection: Projection) {

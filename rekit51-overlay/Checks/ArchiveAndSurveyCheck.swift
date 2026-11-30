@@ -150,6 +150,15 @@ import Foundation
         precondition(legacyWall.height == 2.8)
         precondition((try? distoWindow.resized(width: 4, height: 1, horizontal: 0.01, vertical: 0,
             fromRight: false, fromCeiling: false, wallLength: 4, wallHeight: 2.7)) == nil)
+        var quotedRoom = roomFromSketch
+        quotedRoom.specifiedOpenings = [distoWindow]
+        quotedRoom.dimensionOffsets = ["wall:0": 0.42, "opening:\(distoWindow.id.uuidString):1": -0.25]
+        let withMovedQuotes = roomFromSketch.appending(quotedRoom, includeVideos: false)
+        let reopenedQuotes = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(withMovedQuotes))
+        let movedWindowID = reopenedQuotes.specifiedOpenings!.last!.id.uuidString
+        precondition(reopenedQuotes.dimensionOffsets?["wall:4"] == 0.42)
+        precondition(reopenedQuotes.dimensionOffsets?["opening:\(movedWindowID):1"] == -0.25)
+        precondition(reopenedQuotes.specifiedOpenings?.last?.offset == distoWindow.offset)
         let glazingPoints: [SurveyPoint] = [.init(x: 0.4, z: 0.6), .init(x: 1.8, z: 0.6),
             .init(x: 1.8, z: 1.7), .init(x: 1.3, z: 2.1), .init(x: 0.4, z: 1.8)]
         let glazing = try SurveyOpeningProfile.make(glazingPoints, kind: .fixed, wall: 0, width: 4, ceiling: 2.7)

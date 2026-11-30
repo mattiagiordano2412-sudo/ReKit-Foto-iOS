@@ -462,7 +462,8 @@ struct SurveyDetail: View {
                              wallFaces: drawing.wallFaces,
                              interactiveViewport: true, singleFingerViewportPan: false,
                              showDimensions: showPlanDimensions,
-                             wallDepths: drawWallDepths(drawing)).frame(height: 260)
+                             wallDepths: drawWallDepths(drawing),
+                             dimensionOffsets: displayedDimensionOffsets).frame(height: 260)
                 Toggle("Mostra quote in pianta", isOn: $showPlanDimensions)
                 Button { sheet = .model } label: { Label("Apri modello 3D", systemImage: "cube.transparent") }
                     .accessibilityIdentifier("survey3D")
@@ -794,6 +795,19 @@ struct SurveyDetail: View {
         record = updated
         geometryRevision += 1
         modelRevision += 1
+    }
+
+    private var displayedDimensionOffsets: [String: Double] {
+        guard let offsets = record.dimensionOffsets else { return [:] }
+        if let roomIndex, let rooms = record.rooms, rooms.indices.contains(roomIndex) {
+            let room = rooms[roomIndex]
+            var local: [String: Double] = [:]
+            for index in 0..<max(0, room.wallCount) {
+                local["wall:\(index)"] = offsets["wall:\(room.wallStart + index)"]
+            }
+            return local
+        }
+        return record.merged == nil ? offsets : [:]
     }
 
     private func drawWallDepths(_ drawing: SurveyDrawing) -> [Double] {
@@ -1714,6 +1728,13 @@ struct SurveyElevationView: View {
         func local(_ p: CGPoint) -> SurveyPoint { .init(x: (p.x - rect.minX) / scale, z: (rect.maxY - p.y) / scale) }
     }
 
+    @State private var movingQuote: SurveyClearance?
+    @State private var quoteTranslation: CGSize = .zero
+
+    private func elevationQuoteKey(_ edge: SurveyClearance, opening: UUID) -> String {
+        "elevation:\(opening.uuidString):\(edge.rawValue)"
+    }
+
     private struct Quote {
         let edge: SurveyClearance
         let a: CGPoint
@@ -1728,12 +1749,23 @@ struct SurveyElevationView: View {
               let z1 = points.map(\.z).min(), let z2 = points.map(\.z).max() else { return [] }
         let x = (x1 + x2) / 2, z = (z1 + z2) / 2
         let p = view.screen
-        return [
+        let quotes: [Quote] = [
             .init(edge: .left, a: p(.init(x: 0, z: z2)), b: p(.init(x: x1, z: z2)), offset: .init(dx: 0, dy: -19), metres: x1),
             .init(edge: .right, a: p(.init(x: x2, z: z2)), b: p(.init(x: wallWidth, z: z2)), offset: .init(dx: 0, dy: -19), metres: wallWidth - x2),
             .init(edge: .floor, a: p(.init(x: x, z: 0)), b: p(.init(x: x, z: z1)), offset: .init(dx: 29, dy: 0), metres: z1),
             .init(edge: .ceiling, a: p(.init(x: x, z: z2)), b: p(.init(x: x, z: wallHeight)), offset: .init(dx: 29, dy: 0), metres: wallHeight - z2)
         ]
+        guard drawMode == nil, let selectedID else { return quotes }
+        return quotes.map { quote in
+            let length = hypot(quote.offset.dx, quote.offset.dy)
+            let x = quote.offset.dx / length, y = quote.offset.dy / length
+            let key = elevationQuoteKey(quote.edge, opening: selectedID)
+            let translation = movingQuote == quote.edge ? quoteTranslation.width * x + quoteTranslation.height * y : 0
+            let distance = length + (record.dimensionOffsets?[key] ?? 0) * view.scale + translation
+            let gap = abs(distance) < 9 ? (distance < 0 ? -9.0 : 9.0) : distance
+            return Quote(edge: quote.edge, a: quote.a, b: quote.b, offset: .init(dx: x * gap, dy: y * gap),
+                         metres: quote.metres)
+        }
     }
 
     private func wallPoints(_ entry: SurveyOpening) -> [SurveyPoint] {
@@ -1775,10 +1807,52 @@ struct SurveyElevationView: View {
             }
         }.contentShape(Rectangle())
             .gesture(SpatialTapGesture().onEnded { value in tapProspetto(value.location) })
+            .overlay {
+                GeometryReader { proxy in
+                    if saveGeometry != nil, drawMode == nil, let item = selection,
+                       let view = Prospetto(size: proxy.size, width: wallWidth, height: wallHeight) {
+                        let labels = quotes(for: wallPoints(item), in: view).filter {
+                            item.kind.hasSill || $0.edge == .left || $0.edge == .right
+                        }
+                        ForEach(labels, id: \.edge) { quote in
+                            Rectangle().fill(.clear).frame(width: 44, height: 24).contentShape(Rectangle())
+                                .onTapGesture { edit(.clearance(quote.edge)) }
+                                .gesture(DragGesture(minimumDistance: 6)
+                                    .onChanged { value in
+                                        movingQuote = quote.edge
+                                        quoteTranslation = value.translation
+                                    }
+                                    .onEnded { value in
+                                        movingQuote = nil
+                                        quoteTranslation = .zero
+                                        moveElevationQuote(quote.edge, opening: item.id,
+                                                           translation: value.translation, scale: view.scale)
+                                    })
+                                .position(quote.center)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                }
+            }
             .overlay { GeometryReader { proxy in Color.clear.onAppear { drawingSize = proxy.size }
                 .onChange(of: proxy.size) { drawingSize = $0 }.allowsHitTesting(false) } }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Prospetto quotato").accessibilityIdentifier("surveyElevationCanvas")
+    }
+
+    private func moveElevationQuote(_ edge: SurveyClearance, opening: UUID, translation: CGSize, scale: Double) {
+        let delta = (edge == .left || edge == .right ? -translation.height : translation.width) / scale
+        guard abs(delta) > 0.001 else { return }
+        var updated = record
+        let key = elevationQuoteKey(edge, opening: opening)
+        var offsets = updated.dimensionOffsets ?? [:]
+        offsets[key] = max(-100, min(100, (offsets[key] ?? 0) + delta))
+        updated.dimensionOffsets = offsets
+        do {
+            try saveGeometry?(updated)
+            record = updated
+            problem = ""
+        } catch { problem = error.localizedDescription }
     }
 
     @State private var drawingSize = CGSize.zero

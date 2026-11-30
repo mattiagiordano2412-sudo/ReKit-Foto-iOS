@@ -10,6 +10,7 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
     @Published private(set) var devices: [CBPeripheral] = []
     @Published private(set) var latest: Double?
     @Published private(set) var isReady = false
+    @Published private(set) var isConnecting = false
     let measurements = PassthroughSubject<Double, Never>()
     private var central: CBCentralManager?
     private var connected: CBPeripheral?
@@ -28,22 +29,16 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     func connect(_ device: CBPeripheral) {
-        guard let central else { return }
-        timeout?.cancel()
+        guard let central, central.state == .poweredOn, !isConnecting, !isReady else { return }
         searching = false
         central.stopScan()
         connected = device
-        devices = []
         latest = nil
-        isReady = false
-        status = "Connessione al DISTO…"
-        scheduleTimeout { [weak self] in
-            guard let self, self.connected?.identifier == device.identifier else { return }
-            self.stop()
-            self.status = "Il DISTO non ha risposto. Controlla la modalità Bluetooth del dispositivo e riprova."
-        }
-        // A peripheral connected by iOS or another app still needs a local connection.
-        central.connect(device)
+        isConnecting = true
+        status = "Connessione Bluetooth a \(device.name ?? "DISTO")…"
+        monitor(device, message: "Connessione Bluetooth scaduta. Controlla che il DISTO sia in modalità App e riprova.")
+        if device.state == .connected { readService(device) }
+        else { central.connect(device) }
     }
 
     func stop() {
@@ -55,6 +50,25 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
         devices = []
         latest = nil
         isReady = false
+        isConnecting = false
+    }
+
+    private func fail(_ peripheral: CBPeripheral, message: String) {
+        guard connected?.identifier == peripheral.identifier else { return }
+        timeout?.cancel()
+        connected = nil
+        isConnecting = false
+        isReady = false
+        latest = nil
+        central?.cancelPeripheralConnection(peripheral)
+        status = message
+    }
+
+    private func monitor(_ peripheral: CBPeripheral, message: String) {
+        scheduleTimeout { [weak self, weak peripheral] in
+            guard let peripheral else { return }
+            self?.fail(peripheral, message: message)
+        }
     }
 
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
@@ -111,16 +125,15 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
     }
 
     private func readService(_ peripheral: CBPeripheral) {
-        status = "Lettura del servizio DISTO…"
+        status = "Bluetooth collegato. Ricerca del servizio di misura…"
+        monitor(peripheral, message: "Collegato via Bluetooth, ma il servizio di misura non risponde. Controlla la modalità App sul DISTO.")
         peripheral.delegate = self
-        peripheral.discoverServices([Self.service])
+        peripheral.discoverServices(nil)
     }
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         guard connected?.identifier == peripheral.identifier else { return }
-        timeout?.cancel()
-        connected = nil
-        status = error?.localizedDescription ?? "Connessione al DISTO non riuscita."
+        fail(peripheral, message: "Connessione al DISTO non riuscita. " + (error?.localizedDescription ?? "Riprova."))
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
@@ -129,27 +142,29 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
         connected = nil
         latest = nil
         isReady = false
-        status = "DISTO scollegato."
+        isConnecting = false
+        status = "DISTO scollegato. Selezionalo per ricollegarlo."
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
         guard connected?.identifier == peripheral.identifier else { return }
         guard let service = peripheral.services?.first(where: { $0.uuid == Self.service }), error == nil else {
-            timeout?.cancel()
-            status = "Servizio di misura DISTO non disponibile."; return
+            fail(peripheral, message: "Il dispositivo non espone il servizio di misura DISTO. Verifica la modalità App, oppure usa la modalità tastiera Bluetooth se supportata.")
+            return
         }
+        status = "Servizio di misura trovato. Attivazione della ricezione…"
+        monitor(peripheral, message: "Il DISTO non ha attivato la ricezione. Verifica la modalità App e l’eventuale richiesta di abbinamento su iPhone.")
         peripheral.discoverCharacteristics([Self.distance], for: service)
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
         guard connected?.identifier == peripheral.identifier else { return }
         guard let distance = service.characteristics?.first(where: { $0.uuid == Self.distance }), error == nil else {
-            timeout?.cancel()
-            status = "Caratteristica di misura DISTO non disponibile."; return
+            fail(peripheral, message: "Il servizio DISTO non espone la lettura delle distanze.")
+            return
         }
         guard distance.properties.contains(.notify) || distance.properties.contains(.indicate) else {
-            timeout?.cancel()
-            status = "Questo DISTO non espone le notifiche di misura."
+            fail(peripheral, message: "Questo profilo DISTO non espone le notifiche di misura.")
             return
         }
         peripheral.setNotifyValue(true, for: distance)
@@ -157,12 +172,13 @@ final class DistoConnection: NSObject, ObservableObject, CBCentralManagerDelegat
 
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
         guard connected?.identifier == peripheral.identifier, characteristic.uuid == Self.distance else { return }
-        timeout?.cancel()
-        isReady = characteristic.isNotifying && error == nil
-        guard isReady else {
-            status = "DISTO collegato, ma la ricezione delle misure non è attiva. Controlla la modalità App e riprova."
+        guard characteristic.isNotifying && error == nil else {
+            fail(peripheral, message: "Ricezione DISTO rifiutata. Verifica la modalità App e l’abbinamento Bluetooth su iPhone.")
             return
         }
+        timeout?.cancel()
+        isConnecting = false
+        isReady = true
         status = peripheral.name?.localizedCaseInsensitiveContains("D810") == true
             ? "DISTO D810 pronto. Esegui una nuova misura o premi = per inviare il risultato sul display."
             : "DISTO pronto. Esegui una nuova misura di distanza."
@@ -194,13 +210,16 @@ struct DistoControls: View {
     let use: (Double) -> Void
 
     var body: some View {
-        Button { connection.search() } label: { Label("Collega DISTO Bluetooth", systemImage: "ruler") }
+        Button { connection.search() } label: { Label("Cerca DISTO Bluetooth", systemImage: "ruler") }
+            .buttonStyle(.borderless).disabled(connection.isConnecting)
             .onReceive(connection.measurements) { meters in
                 if fillsAutomatically { use(meters) }
             }
         if !connection.status.isEmpty { Text(connection.status).font(.footnote).foregroundStyle(.secondary) }
         ForEach(connection.devices, id: \.identifier) { device in
-            Button(device.name ?? "Leica DISTO") { connection.connect(device) }
+            Button { connection.connect(device) } label: {
+                Label("Collega " + (device.name ?? "Leica DISTO"), systemImage: "link")
+            }.buttonStyle(.borderless).disabled(connection.isConnecting || connection.isReady)
         }
         if !fillsAutomatically, let meters = connection.latest {
             Button("Usa misura DISTO \(meters.formatted(.number.precision(.fractionLength(3)))) m") { use(meters) }
@@ -215,6 +234,9 @@ struct DistoMeasureSheet: View {
     let title: String
     let use: (Double) -> Void
     @State private var received = false
+    @State private var keyboardValue = ""
+    @State private var keyboardMode = false
+    @FocusState private var keyboardFocused: Bool
 
     var body: some View {
         NavigationStack {
@@ -223,12 +245,22 @@ struct DistoMeasureSheet: View {
                     if connection.isReady {
                         Text("Esegui una misura sul DISTO. ReKit inserirà il prossimo valore nella quota selezionata.")
                     }
-                    DistoControls(connection: connection, fillsAutomatically: true) { value in
-                        guard !received else { return }
-                        received = true
-                        use(value)
-                        dismiss()
+                    DistoControls(connection: connection, fillsAutomatically: true, use: accept)
+                }
+                if !connection.isReady {
+                    Section {
+                        Toggle("DISTO come tastiera Bluetooth", isOn: $keyboardMode)
+                        if keyboardMode {
+                            Text("Sul DISTO seleziona la modalità numerica, con unità in metri, e collegalo nelle impostazioni Bluetooth dell’iPhone.")
+                                .font(.footnote)
+                            TextField("Valore ricevuto in metri", text: $keyboardValue)
+                                .keyboardType(.decimalPad).focused($keyboardFocused)
+                                .onSubmit(useKeyboardValue)
+                            Button("Usa valore ricevuto", action: useKeyboardValue)
+                                .disabled(keyboardDistance(keyboardValue) == nil)
+                        }
                     }
+                    .onChange(of: keyboardMode) { keyboardFocused = $0 }
                 }
             }
             .navigationTitle(title)
@@ -236,6 +268,22 @@ struct DistoMeasureSheet: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Chiudi") { dismiss() } } }
         }
         .presentationDetents([.medium, .large])
+    }
+
+    private func accept(_ value: Double) {
+        guard !received else { return }
+        received = true
+        use(value)
+        dismiss()
+    }
+
+    private func useKeyboardValue() {
+        if let value = keyboardDistance(keyboardValue) { accept(value) }
+    }
+
+    private func keyboardDistance(_ input: String) -> Double? {
+        guard let value = SurveyRecord.meters(input), (0.01...302).contains(value) else { return nil }
+        return value
     }
 }
 
