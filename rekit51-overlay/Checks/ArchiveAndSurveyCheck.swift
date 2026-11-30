@@ -119,7 +119,7 @@ import Foundation
         }
         precondition(SurveyLiveSoffits.detect(distantCeiling + loweredMesh, risers: risers,
                                              minimumHeight: 1.75, ceiling: 3.4).edges.isEmpty)
-        let rotated = SurveyLiveSoffits.detect(highMesh.map {
+        let rotatedSoffit = SurveyLiveSoffits.detect(highMesh.map {
             .init(point: SIMD3(-$0.point.z, $0.point.y, $0.point.x), area: $0.area)
         } + loweredMesh.map {
             .init(point: SIMD3(-$0.point.z, $0.point.y, $0.point.x), area: $0.area)
@@ -127,8 +127,8 @@ import Foundation
             .init(center: SIMD3(-$0.center.z, $0.center.y, $0.center.x), bottom: $0.bottom,
                   top: $0.top, normal: SIMD3(-1, 0, 0))
         }, minimumHeight: 1.75, ceiling: nil, angle: .pi / 2)
-        precondition(rotated.profiles == 1 && rotated.containsUnderside(SIMD3(-1.35, 2.47, 0.25)))
-        precondition(rotated.containsRiser(SIMD3(-1.29, 2.56, 0.25), normal: SIMD3(-1, 0, 0)))
+        precondition(rotatedSoffit.profiles == 1 && rotatedSoffit.containsUnderside(SIMD3(-1.35, 2.47, 0.25)))
+        precondition(rotatedSoffit.containsRiser(SIMD3(-1.29, 2.56, 0.25), normal: SIMD3(-1, 0, 0)))
         let glazingPoints: [SurveyPoint] = [.init(x: 0.4, z: 0.6), .init(x: 1.8, z: 0.6),
             .init(x: 1.8, z: 1.7), .init(x: 1.3, z: 2.1), .init(x: 0.4, z: 1.8)]
         let glazing = try SurveyOpeningProfile.make(glazingPoints, kind: .fixed, wall: 0, width: 4, ceiling: 2.7)
