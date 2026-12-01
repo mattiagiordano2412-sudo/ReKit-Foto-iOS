@@ -176,6 +176,13 @@ import Foundation
         let windowHost = firstRoom[0].transformed(originZ: -0.10)
         let projected = SurveyOpening.symbols([window, window], in: [windowHost], projectedOn: firstRoom)
         precondition(projected.count == 1 && projected[0].cut.z1 == 0 && projected[0].cut.z2 == 0)
+        let splitScan = [
+            SurveyWall(x1: 0, z1: 0, x2: 2.25, z2: 0),
+            SurveyWall(x1: 2, z1: 0, x2: 4, z2: 0),
+            SurveyWall(x1: 0, z1: 0, x2: -0.5, z2: 0.1)
+        ] + Array(firstRoom.dropFirst())
+        let scanContour = SurveyOutline.scannedRoomCorners(splitScan, area: 12)
+        precondition(scanContour.count == 5 && SurveyOutline.contains(.init(x: 2, z: 1.5), in: scanContour))
 
         let replacedPerimeter = [
             SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0),

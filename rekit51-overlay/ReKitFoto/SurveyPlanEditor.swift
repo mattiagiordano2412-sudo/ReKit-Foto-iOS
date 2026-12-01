@@ -127,7 +127,10 @@ struct SurveyPlanEditor: View {
             guard room.wallStart >= 0, room.wallStart <= record.walls.count, room.wallCount >= 3,
                   room.wallCount <= record.walls.count - room.wallStart else { return }
             let indices = Array(room.wallStart..<(room.wallStart + room.wallCount))
-            let polygon = SurveyOutline.corners(indices.map { record.walls[$0] })
+            let walls = indices.map { record.walls[$0] }
+            let polygon = record.mergedRoomPlacementVerified == true && room.method == "roomplan-lidar"
+                ? SurveyOutline.scannedRoomCorners(walls, area: room.areaM2)
+                : SurveyOutline.corners(walls)
             result[index] = polygon.isEmpty
                 ? SurveyOutline.closedCycle(walls: record.walls, required: indices, available: [], faces: faces)?.corners
                 : polygon

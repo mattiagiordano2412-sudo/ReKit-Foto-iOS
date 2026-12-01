@@ -712,7 +712,7 @@ struct SurveyRoomPlacement {
                 else { return nil }
                 pose = match
             }
-            let outline = SurveyOutline.corners(local)
+            let outline = SurveyOutline.scannedRoomCorners(local, area: room.areaM2)
             if !outline.isEmpty {
                 let footprint = outline.map(pose.point)
                 guard !footprints.contains(where: { overlaps(footprint, $0) }) else { return nil }
@@ -2297,7 +2297,7 @@ enum SurveyOutline {
     }
 
     static func closedCycle(walls: [SurveyWall], required: [Int], available: [Int],
-                            faces: [SurveyWallFace] = []) -> ClosedCycle? {
+                            faces: [SurveyWallFace] = [], joiningScanOverlaps: Bool = false) -> ClosedCycle? {
         guard let first = required.first ?? available.first else { return nil }
         let mandatory = Set(required)
         let candidates = required + available
@@ -2312,6 +2312,17 @@ enum SurveyOutline {
             let a = end(lhs, lhsSide), b = end(rhs, rhsSide)
             let gap = a.distance(to: b)
             if gap < 0.10 { return true }
+            if joiningScanOverlaps, gap <= 0.36 {
+                let c = end(lhs, 1 - lhsSide), d = end(rhs, 1 - rhsSide)
+                let length = a.distance(to: c), otherLength = b.distance(to: d)
+                if min(length, otherLength) > gap {
+                    let ux = (c.x - a.x) / length, uz = (c.z - a.z) / length
+                    let vx = (d.x - b.x) / otherLength, vz = (d.z - b.z) / otherLength
+                    let dx = b.x - a.x, dz = b.z - a.z
+                    if ux * vx + uz * vz < -0.97, dx * ux + dz * uz > 0,
+                       abs(dx * uz - dz * ux) < 0.06 { return true }
+                }
+            }
             guard gap < 0.20, faceCorners.indices.contains(lhs), faceCorners.indices.contains(rhs) else { return false }
             return a.distance(to: faceCorners[rhs][3 - rhsSide]) < 0.004
                 || b.distance(to: faceCorners[lhs][3 - lhsSide]) < 0.004
@@ -2364,6 +2375,17 @@ enum SurveyOutline {
         guard walls[first].length >= 0.05 else { return nil }
         search(from: first, side: 1)
         return best
+    }
+
+    static func scannedRoomCorners(_ walls: [SurveyWall], area: Double?) -> [SurveyPoint] {
+        let direct = corners(walls)
+        if !direct.isEmpty { return direct }
+        guard let longest = walls.indices.max(by: { walls[$0].length < walls[$1].length }),
+              let cycle = closedCycle(walls: walls, required: [longest],
+                                      available: walls.indices.filter { $0 != longest }, joiningScanOverlaps: true)
+        else { return [] }
+        if let area, area > 0, !(0.65...1.35).contains(cycle.area / area) { return [] }
+        return cycle.corners
     }
 
     static func corners(_ walls: [SurveyWall]) -> [SurveyPoint] {
