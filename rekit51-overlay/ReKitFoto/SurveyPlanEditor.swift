@@ -21,8 +21,8 @@ struct SurveyPlanEditor: View {
         case straight = "In linea", perpendicular = "A 90°", corner = "A uno spigolo"
     }
     private enum RoomAlignment {
-        case source
-        case reference(Int)
+        case reference
+        case source(referenceWall: Int, referenceRoom: Int)
     }
     @State private var extendingWall = false
     @State private var wallExtension = WallExtension.perpendicular
@@ -169,9 +169,11 @@ struct SurveyPlanEditor: View {
                 }
                 if joiningWalls {
                     HStack {
-                        Text(firstJoinSide == nil ? "Tocca la parte da conservare sulla prima parete."
-                             : "Tocca la parte da conservare sulla seconda parete.")
-                            .font(.subheadline)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Rifila o estendi ad angolo").font(.subheadline.weight(.semibold))
+                            Text(firstJoinSide == nil ? "Tocca la parte da conservare sulla prima parete."
+                                 : "Tocca la parte da conservare sulla seconda parete.").font(.footnote)
+                        }
                         Spacer()
                         Button("Annulla", action: cancelWallDrawing)
                     }.padding(.horizontal, 10).padding(.vertical, 4)
@@ -179,8 +181,10 @@ struct SurveyPlanEditor: View {
                 if drawingWall {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(wallDrawingPrompt)
-                                .font(.subheadline)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if extendingWall { Text("Estendi da uno spigolo").font(.subheadline.weight(.semibold)) }
+                                Text(wallDrawingPrompt).font(.footnote)
+                            }
                             Spacer()
                             Button("Annulla", action: cancelWallDrawing)
                         }
@@ -447,8 +451,11 @@ struct SurveyPlanEditor: View {
                         DistoDistanceField(title: "Spostamento perpendicolare (m)", text: $wallOffset,
                                            connection: disto, signed: true)
                         Button(action: moveWall) {
-                            wallCommandLabel("Sposta parete con aperture", glyph: .move)
-                        }.disabled(wallOffset.isEmpty)
+                            SurveyEditGlyph.move.icon()
+                        }
+                        .buttonStyle(SurveyEditButtonStyle(title: "Sposta parete con aperture", fillsRow: true))
+                        .accessibilityLabel("Sposta parete con aperture")
+                        .disabled(wallOffset.isEmpty)
                         Button {
                             beginWallDrawing()
                             drawingWall = false
@@ -456,16 +463,20 @@ struct SurveyPlanEditor: View {
                             firstJoinSide = nil
                             directMeasure = false
                         } label: {
-                            wallCommandLabel("Rifila o estendi ad angolo", glyph: .corner)
+                            SurveyEditGlyph.corner.icon()
                         }
+                        .buttonStyle(SurveyEditButtonStyle(title: "Rifila o estendi ad angolo", fillsRow: true))
+                        .accessibilityLabel("Rifila o estendi ad angolo")
                         Button {
                             beginWallDrawing()
                             extendingWall = true
                             wallExtension = .perpendicular
                             directMeasure = false
                         } label: {
-                            wallCommandLabel("Estendi da uno spigolo", glyph: .extend)
+                            SurveyEditGlyph.extend.icon()
                         }
+                        .buttonStyle(SurveyEditButtonStyle(title: "Estendi da uno spigolo", fillsRow: true))
+                        .accessibilityLabel("Estendi da uno spigolo")
                         Button("Elimina parete", role: .destructive) { wallToDelete = selected }
                             .disabled(record.walls.count <= 1)
                             .confirmationDialog("Eliminare la parete e le sue aperture?", isPresented: Binding(
@@ -517,12 +528,6 @@ struct SurveyPlanEditor: View {
         }
     }
 
-    private func wallCommandLabel(_ title: String, glyph: SurveyEditGlyph) -> some View {
-        Label { Text(title) } icon: { glyph.icon() }
-            .frame(maxWidth: .infinity, minHeight: SurveyEditGlyph.touchSize, alignment: .leading)
-            .contentShape(Rectangle())
-    }
-
     private var planCanvas: some View {
         SurveyCanvas(walls: record.walls, openings: record.openings, furniture: visibleObjects,
                      reference: activeWall ?? (inlineMeasure ? selected : nil),
@@ -544,7 +549,7 @@ struct SurveyPlanEditor: View {
                      preservesRoomViewport: dragMode == .rooms,
                      roomPressEnabled: dragMode == .rooms && roomAlignment == nil && !drawingWall && !joiningWalls,
                      alignmentWalls: roomAlignmentWalls,
-                     alignmentSource: roomAlignmentSource,
+                     alignmentSelection: roomAlignmentReference,
                      alignmentWallPicked: pickRoomAlignmentWall,
                      wallSnapPoints: drawingWall ? wallSnapPoints : nil,
                      wallSketchStart: newWallStart,
@@ -1500,19 +1505,19 @@ struct SurveyPlanEditor: View {
         transformRoom(angle: angle, from: (center.x, center.z), to: (center.x, center.z))
     }
 
-    private var roomAlignmentSource: Int? {
-        if case .reference(let source)? = roomAlignment { return source }
+    private var roomAlignmentReference: Int? {
+        if case .source(let referenceWall, _)? = roomAlignment { return referenceWall }
         return nil
     }
 
     private var roomAlignmentWalls: [Int]? {
         switch roomAlignment {
-        case .source?:
-            return Array(activeRange ?? 0..<0).filter { record.walls[$0].length > 0.09 }
         case .reference?:
             return (record.rooms ?? []).indices.filter { $0 != activeRoom }.flatMap { index in
                 Array(wallRange(for: index) ?? 0..<0).filter { record.walls[$0].length > 0.09 }
             }
+        case .source?:
+            return Array(activeRange ?? 0..<0).filter { record.walls[$0].length > 0.09 }
         case nil:
             return nil
         }
@@ -1520,16 +1525,16 @@ struct SurveyPlanEditor: View {
 
     private func pickRoomAlignmentWall(_ index: Int) {
         switch roomAlignment {
-        case .source?:
-            guard activeRange?.contains(index) == true else { return }
-            roomAlignment = .reference(index)
-        case .reference(let source)?:
+        case .reference?:
             guard let rooms = record.rooms,
                   let referenceRoom = rooms.indices.first(where: { $0 != activeRoom && wallRange(for: $0)?.contains(index) == true })
             else { return }
+            roomAlignment = .source(referenceWall: index, referenceRoom: referenceRoom)
+        case .source(let referenceWall, let referenceRoom)?:
+            guard activeRange?.contains(index) == true else { return }
             adjacentRoom = referenceRoom
-            alignmentWall = source
-            alignmentReference = index
+            alignmentWall = index
+            alignmentReference = referenceWall
             alignRooms()
         case nil:
             break
@@ -1538,15 +1543,22 @@ struct SurveyPlanEditor: View {
 
     @ViewBuilder private var roomPlacementControls: some View {
         if let roomAlignment {
-            Text(roomAlignmentSource == nil ? "Tocca una parete del locale da spostare." : "Tocca una parete dell’altro locale.")
+            Text("Allinea locali").font(.subheadline.weight(.semibold))
+            Text(roomAlignmentReference == nil ? "Tocca la parete di riferimento dell’altro locale."
+                 : "Tocca una parete del locale da spostare.")
                 .font(.footnote).foregroundStyle(.secondary)
             HStack {
                 Button("Annulla") { self.roomAlignment = nil }
                 Button("Scegli dall’elenco") {
-                    guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }
-                    if case .reference(let source) = roomAlignment { alignmentWall = source }
-                    else { alignmentWall = moving.lowerBound }
-                    alignmentReference = fixed.lowerBound
+                    guard let moving = activeRange else { return }
+                    alignmentWall = moving.lowerBound
+                    if case .source(let wall, let room) = roomAlignment {
+                        adjacentRoom = room
+                        alignmentReference = wall
+                    } else {
+                        guard let fixed = wallRange(for: adjacentRoom) else { return }
+                        alignmentReference = fixed.lowerBound
+                    }
                     showRoomAlignment = true
                 }.disabled(wallRange(for: adjacentRoom) == nil)
             }.buttonStyle(.bordered)
@@ -1575,15 +1587,14 @@ struct SurveyPlanEditor: View {
         }
         if roomAlignment == nil {
             Button {
-                roomAlignment = .source
+                roomAlignment = .reference
             } label: {
-                Label { Text("Allinea locali") } icon: { SurveyEditGlyph.align.icon() }
-                    .frame(minHeight: SurveyEditGlyph.touchSize)
-                    .contentShape(Rectangle())
+                SurveyEditGlyph.align.icon()
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(SurveyEditButtonStyle(title: "Allinea locali"))
             .disabled(activeRoom == nil || wallRange(for: adjacentRoom) == nil || drawingWall || joiningWalls)
-            .accessibilityHint("Scegli in pianta una parete per ciascun locale.")
+            .accessibilityLabel("Allinea locali")
+            .accessibilityHint("Inizia dalla parete di riferimento dell’altro locale.")
         }
     }
 

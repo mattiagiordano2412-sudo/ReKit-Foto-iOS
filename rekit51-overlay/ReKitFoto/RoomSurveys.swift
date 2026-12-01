@@ -600,6 +600,65 @@ enum SurveyEditGlyph: Shape {
     }
 }
 
+struct SurveyEditTouchLabel: View {
+    let title: String
+    let pressed: Bool
+    var badge = true
+    @State private var recentlyPressed = false
+
+    var body: some View {
+        Group {
+            if badge {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .fixedSize()
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(rekitBlue, in: RoundedRectangle(cornerRadius: 8))
+            } else {
+                Text(title).foregroundStyle(.primary)
+            }
+        }
+        .opacity(pressed || recentlyPressed ? 1 : 0)
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
+        .onChange(of: pressed) { if $0 { recentlyPressed = true } }
+        .task(id: pressed) {
+            guard !pressed, recentlyPressed else { return }
+            do { try await Task.sleep(nanoseconds: 1_250_000_000) } catch { return }
+            recentlyPressed = false
+        }
+    }
+}
+
+struct SurveyEditButtonStyle: ButtonStyle {
+    let title: String
+    var fillsRow = false
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 10) {
+            configuration.label
+                .foregroundStyle(isEnabled ? rekitBlue : Color.secondary)
+                .frame(width: SurveyEditGlyph.touchSize, height: SurveyEditGlyph.touchSize)
+                .background(rekitBlue.opacity(configuration.isPressed ? 0.24 : 0.10),
+                            in: RoundedRectangle(cornerRadius: 12))
+            if fillsRow {
+                SurveyEditTouchLabel(title: title, pressed: configuration.isPressed, badge: false)
+            }
+        }
+        .frame(maxWidth: fillsRow ? .infinity : nil, alignment: .leading)
+        .contentShape(Rectangle())
+        .overlay(alignment: .top) {
+            if !fillsRow {
+                SurveyEditTouchLabel(title: title, pressed: configuration.isPressed)
+                    .alignmentGuide(.top) { $0.height + 6 }
+            }
+        }
+    }
+}
+
 struct SurveyCanvas: View {
     let walls: [SurveyWall]
     let openings: [SurveyWall]
@@ -652,15 +711,16 @@ struct SurveyCanvas: View {
     var preservesRoomViewport = false
     var roomPressEnabled = false
     var alignmentWalls: [Int]? = nil
-    var alignmentSource: Int? = nil
+    var alignmentSelection: Int? = nil
     var alignmentWallPicked: ((Int) -> Void)?
     var wallSnapPoints: [SurveyPoint]?
     var wallSketchStart: SurveyPoint?
     var wallSketchFreeEnd = false
     var wallSketchPicked: ((SurveyPoint) -> Void)?
     var wallJoinPicked: ((Int, SurveyPoint) -> Void)?
-    @GestureState private var roomRotation = 0.0
+    @GestureState private var roomRotation: Double? = nil
     @GestureState private var roomHandleDrag: CGSize? = nil
+    @State private var roomHandleTitle = "Sposta locale"
     @State private var dimensionDrag: (key: String, direction: CGVector)?
     @State private var drag: CGSize = .zero
     @State private var pan: CGSize = .zero
@@ -703,7 +763,7 @@ struct SurveyCanvas: View {
                     fill.closeSubpath()
                     context.fill(fill, with: .color(rekitBlue.opacity(0.14)))
                 }
-                if abs(roomRotation) > 0.001, let draggingWalls, let center = rotationCenter {
+                if let roomRotation, abs(roomRotation) > 0.001, let draggingWalls, let center = rotationCenter {
                     let preview = Path { path in
                         func rotated(_ x: Double, _ z: Double) -> CGPoint {
                             let dx = x - center.x, dz = z - center.z
@@ -911,7 +971,7 @@ struct SurveyCanvas: View {
                         for index in alignmentWalls {
                             stroke(index, color: rekitBlue.opacity(0.65), width: 4)
                         }
-                        if let alignmentSource { stroke(alignmentSource, color: .orange, width: 5) }
+                        if let alignmentSelection { stroke(alignmentSelection, color: .orange, width: 5) }
                     }.allowsHitTesting(false)
                 }
             }
@@ -939,7 +999,7 @@ struct SurveyCanvas: View {
         let half = SurveyEditGlyph.touchSize / 2
         let spacing = SurveyEditGlyph.touchSize + 8
         let groupX = min(size.width - half - spacing / 2 - 4, max(half + spacing / 2 + 4, pivot.x))
-        let y = min(size.height - half - 4, max(half + 4, top - half - 9))
+        let y = min(size.height - half - 46, max(half + 4, top - half - 9))
         let moveHandle = CGPoint(x: groupX - spacing / 2, y: y)
         let rotateHandle = CGPoint(x: groupX + spacing / 2, y: y)
         let arm = CGVector(dx: rotateHandle.x - pivot.x, dy: rotateHandle.y - pivot.y)
@@ -954,9 +1014,11 @@ struct SurveyCanvas: View {
         }
         return ZStack {
             roomHandle(.move)
-                .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($roomHandleDrag) { value, state, _ in state = value.translation }
-                    .onEnded { move($0.translation) })
+                    .onEnded {
+                        if hypot($0.translation.width, $0.translation.height) >= 4 { move($0.translation) }
+                    })
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Sposta locale")
                 .accessibilityHint("Trascina per spostare il locale selezionato.")
@@ -966,9 +1028,11 @@ struct SurveyCanvas: View {
                 .accessibilityAction(named: Text("Sposta in basso")) { move(CGSize(width: 0, height: 12)) }
                 .position(moveHandle)
             roomHandle(.rotate)
-                .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .updating($roomRotation) { value, state, _ in state = angle(value.translation) }
-                    .onEnded { roomRotated?(angle($0.translation)) })
+                    .onEnded {
+                        if hypot($0.translation.width, $0.translation.height) >= 4 { roomRotated?(angle($0.translation)) }
+                    })
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel("Ruota locale")
                 .accessibilityHint("Trascina per ruotare il locale selezionato.")
@@ -980,7 +1044,12 @@ struct SurveyCanvas: View {
                     }
                 }
                 .position(rotateHandle)
+            SurveyEditTouchLabel(title: roomHandleTitle, pressed: roomHandleDrag != nil || roomRotation != nil)
+                .position(x: groupX, y: y + half + 20)
+                .allowsHitTesting(false)
         }
+        .onChange(of: roomHandleDrag != nil) { if $0 { roomHandleTitle = "Sposta locale" } }
+        .onChange(of: roomRotation != nil) { if $0 { roomHandleTitle = "Ruota locale" } }
     }
 
     private func roomHandle(_ glyph: SurveyEditGlyph) -> some View {
