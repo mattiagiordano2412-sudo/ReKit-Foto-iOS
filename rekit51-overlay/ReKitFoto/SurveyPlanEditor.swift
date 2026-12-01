@@ -24,6 +24,8 @@ struct SurveyPlanEditor: View {
     @State private var wallExtension = WallExtension.perpendicular
     @State private var wallToDelete: Int?
     @State private var drawingWall = false
+    @State private var joiningWalls = false
+    @State private var firstJoinSide: (wall: Int, point: SurveyPoint)?
     @State private var checkedRoomContours = false
     @State private var newWallStart: SurveyPoint?
     @State private var perpendicularWall = false
@@ -159,6 +161,15 @@ struct SurveyPlanEditor: View {
                 }
                 if let entry = activeOpening {
                     temporaryOffsets(entry)
+                }
+                if joiningWalls {
+                    HStack {
+                        Text(firstJoinSide == nil ? "Tocca la parte da conservare sulla prima parete."
+                             : "Tocca la parte da conservare sulla seconda parete.")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("Annulla", action: cancelWallDrawing)
+                    }.padding(.horizontal, 10).padding(.vertical, 4)
                 }
                 if drawingWall {
                     VStack(alignment: .leading, spacing: 6) {
@@ -427,6 +438,16 @@ struct SurveyPlanEditor: View {
                             applyLength()
                             if error.isEmpty { directMeasure = false }
                         }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
+                        DistoDistanceField(title: "Spostamento perpendicolare (m)", text: $wallOffset,
+                                           connection: disto, signed: true)
+                        Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
+                        Button("Rifila o estendi ad angolo") {
+                            beginWallDrawing()
+                            drawingWall = false
+                            joiningWalls = true
+                            firstJoinSide = nil
+                            directMeasure = false
+                        }
                         Button("Estendi da uno spigolo") {
                             beginWallDrawing()
                             extendingWall = true
@@ -499,13 +520,14 @@ struct SurveyPlanEditor: View {
                      wallQuotes: wallQuotes, wallQuotePicked: openWallQuote,
                      openingWidthPicked: { if dragMode != .pan { opening = $0 } },
                      dimensionOffsets: record.dimensionOffsets ?? [:],
-                     dimensionMoved: dragMode == .dimensions && !drawingWall ? moveDimension : nil,
+                     dimensionMoved: dragMode == .dimensions && !drawingWall && !joiningWalls ? moveDimension : nil,
                      rotationCenter: roomRotationCenter,
                      roomRotated: rotateActiveRoom,
                      wallSnapPoints: drawingWall ? wallSnapPoints : nil,
                      wallSketchStart: newWallStart,
                      wallSketchFreeEnd: newWallStart != nil && (extendingWall ? wallExtension != .corner : perpendicularWall),
-                     wallSketchPicked: pickWallSketchPoint)
+                     wallSketchPicked: pickWallSketchPoint,
+                     wallJoinPicked: joiningWalls ? pickJoinSide : nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .accessibilityElement(children: .contain).accessibilityIdentifier("surveyEditorCanvas")
     }
@@ -518,7 +540,7 @@ struct SurveyPlanEditor: View {
     }
 
     private var wallQuotes: [SurveyWallQuote] {
-        guard dragMode != .pan, !drawingWall else { return [] }
+        guard dragMode != .pan, !drawingWall, !joiningWalls else { return [] }
         if dragMode == .rooms {
             guard let center = roomRotationCenter, let moving = activeRange,
                   let fixed = wallRange(for: adjacentRoom) else { return [] }
@@ -630,7 +652,7 @@ struct SurveyPlanEditor: View {
     }
 
     private func canDrag(_ target: SurveyCanvas.Target) -> Bool {
-        guard dragMode != .pan, !drawingWall else { return false }
+        guard dragMode != .pan, !drawingWall, !joiningWalls else { return false }
         switch target {
         case .wall(let index): return dragMode == .walls || (dragMode != .rooms && activeWall == index)
         case .opening(let entry): return dragMode == .openings || (dragMode != .rooms && activeOpeningID == entry.id)
@@ -1045,9 +1067,64 @@ struct SurveyPlanEditor: View {
     }
 
     private func cancelWallDrawing() {
+        joiningWalls = false
+        firstJoinSide = nil
         extendingWall = false
         drawingWall = false
         newWallStart = nil
+    }
+
+    private func pickJoinSide(_ index: Int, _ point: SurveyPoint) {
+        guard let first = firstJoinSide else {
+            firstJoinSide = (index, point)
+            pickWall(index)
+            return
+        }
+        guard index != first.wall else { firstJoinSide = (index, point); return }
+        guard let joined = SurveyWall.cornerJoin(record.walls[first.wall], keepA: first.point,
+                                                 record.walls[index], keepB: point) else {
+            error = "Scegli due pareti che possano formare un angolo."
+            return
+        }
+        let replaced = [first.wall: joined.0, index: joined.1]
+        var openings = typed
+        var walls = record.walls
+        for (wallIndex, next) in replaced {
+            let old = record.walls[wallIndex]
+            let offset = ((old.x1 - next.x1) * (next.x2 - next.x1) + (old.z1 - next.z1) * (next.z2 - next.z1)) / next.length
+            for i in openings.indices where openings[i].wallIndex == wallIndex {
+                openings[i].offset += offset
+                if abs(openings[i].offset) < 0.001 { openings[i].offset = 0 }
+                guard openings[i].offset >= 0, openings[i].offset + openings[i].width <= next.length + 0.001 else {
+                    error = "La giunzione taglierebbe una porta o una finestra."
+                    return
+                }
+            }
+            for cut in record.openings where old.openingInterval(cut) != nil {
+                guard let interval = next.openingInterval(cut), interval.end - interval.start >= cut.length - 0.002 else {
+                    error = "La giunzione taglierebbe un’apertura rilevata."
+                    return
+                }
+            }
+            walls[wallIndex] = next
+        }
+        let faces = SurveyWallFace.build(walls: walls, depths: walls.indices.map(record.wallDepth), sections: record.wallSections)
+        let a = faces[first.wall], b = faces[index]
+        let aJoints = [a.jointStart, a.jointEnd].compactMap { $0 }
+        let bJoints = [b.jointStart, b.jointEnd].compactMap { $0 }
+        guard aJoints.contains(where: { point in bJoints.contains { point.distance(to: $0) < 0.004 } }) else {
+            error = "Le facce esterne non possono raccordarsi in questo punto."
+            return
+        }
+        var selectedIndex = index
+        update { plan in
+            plan.walls = walls
+            if plan.specifiedOpenings != nil { plan.specifiedOpenings = openings }
+            updateRoomAreas(&plan)
+            selectedIndex = recoverClosedRooms(&plan, preferredWall: index) ?? index
+        }
+        cancelWallDrawing()
+        pickWall(selectedIndex)
     }
 
     private func pickWallSketchPoint(_ point: SurveyPoint) {

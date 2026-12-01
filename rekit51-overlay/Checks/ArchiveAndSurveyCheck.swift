@@ -119,6 +119,21 @@ import Foundation
         precondition(roomSpacing.count == 1 && roomSpacing[0].value == 0 && roomSpacing[0].direction == -1)
         precondition(roomSpacing[0].wallAnchor == .init(x: 5, z: 2))
         precondition(roomSpacing[0].referenceAnchor == .init(x: 6, z: 2))
+        let trimWall = SurveyWall(x1: 0, z1: 0, x2: 5, z2: 0)
+        let shortWall = SurveyWall(x1: 3, z1: 1, x2: 3, z2: 4)
+        let joined = SurveyWall.cornerJoin(trimWall, keepA: .init(x: 1, z: 0),
+                                           shortWall, keepB: .init(x: 3, z: 3))!
+        precondition(joined.0.x2 == 3 && joined.0.z2 == 0 && joined.1.x1 == 3 && joined.1.z1 == 0)
+        precondition(joined.0.length == 3 && joined.1.length == 4)
+        let joinFaces = SurveyWallFace.build(walls: [joined.0, joined.1], depths: [0.11, 0.22])
+        guard let outerEnd = joinFaces[0].jointEnd, let outerStart = joinFaces[1].jointStart else {
+            fatalError("Missing exterior wall joint")
+        }
+        precondition(outerEnd.distance(to: outerStart) < 0.0001)
+        precondition(abs(outerEnd.x - 3) > 0.21 && abs(outerEnd.z) > 0.10)
+        precondition(SurveyWall.cornerJoin(trimWall, keepA: .init(x: 1, z: 0),
+                                          trimWall, keepB: .init(x: 3, z: 0)) == nil)
+
         let replacedPerimeter = [
             SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0),
             SurveyWall(x1: 4, z1: 0, x2: 4, z2: 3),

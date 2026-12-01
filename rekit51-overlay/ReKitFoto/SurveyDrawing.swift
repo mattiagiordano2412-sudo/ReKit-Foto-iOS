@@ -54,6 +54,38 @@ extension SurveyWall {
         return .init(x: start.x + nx * distance, z: start.z + nz * distance)
     }
 
+    static func cornerJoin(_ a: SurveyWall, keepA: SurveyPoint, _ b: SurveyWall,
+                           keepB: SurveyPoint) -> (SurveyWall, SurveyWall)? {
+        let al = a.length, bl = b.length
+        guard al >= 0.09, bl >= 0.09 else { return nil }
+        let ax = (a.x2 - a.x1) / al, az = (a.z2 - a.z1) / al
+        let bx = (b.x2 - b.x1) / bl, bz = (b.z2 - b.z1) / bl
+        let determinant = ax * bz - az * bx
+        guard abs(determinant) > 0.05 else { return nil }
+        let t = ((b.x1 - a.x1) * bz - (b.z1 - a.z1) * bx) / determinant
+        let x = a.x1 + t * ax, z = a.z1 + t * az
+
+        func joined(_ wall: SurveyWall, keep: SurveyPoint, ux: Double, uz: Double) -> SurveyWall? {
+            let fromCorner = (keep.x - x) * ux + (keep.z - z) * uz
+            let length = wall.length
+            let corner = (x - wall.x1) * ux + (z - wall.z1) * uz
+            var result = wall
+            if corner <= 0 || (corner < length && fromCorner > 0) {
+                guard max(0, -corner) <= 100 else { return nil }
+                result.x1 = x
+                result.z1 = z
+            } else {
+                guard max(0, corner - length) <= 100 else { return nil }
+                result.x2 = x
+                result.z2 = z
+            }
+            return result.length >= 0.09 ? result : nil
+        }
+        guard let first = joined(a, keep: keepA, ux: ax, uz: az),
+              let second = joined(b, keep: keepB, ux: bx, uz: bz) else { return nil }
+        return (first, second)
+    }
+
     static func alignment(on fixed: SurveyWall, moving: SurveyWall)
         -> (angle: Double, origin: SurveyPoint, destination: SurveyPoint)? {
         guard fixed.length > 0.09, moving.length > 0.09 else { return nil }
@@ -116,31 +148,36 @@ struct SurveyWallFace {
                     faces[index] = .init(interior: wall, outward: .init(x: -nx, z: -nz), depth: face.depth)
                 }
             }
-            guard !polygon.isEmpty else { continue }
-            for index in range {
-                let face = faces[index], wall = face.interior
-                func joint(_ x: Double, _ z: Double) -> SurveyPoint? {
-                    let point = SurveyPoint(x: x, z: z)
-                    let adjacent = range.filter { candidate in
-                        guard candidate != index else { return false }
-                        let edge = walls[candidate]
-                        return min(point.distance(to: .init(x: edge.x1, z: edge.z1)),
-                                   point.distance(to: .init(x: edge.x2, z: edge.z2))) < 0.04
-                    }
-                    guard adjacent.count == 1, let other = adjacent.first else { return nil }
-                    let neighbor = faces[other]
-                    let a = face.outward, b = neighbor.outward
-                    let determinant = a.x * b.z - a.z * b.x
-                    guard abs(determinant) > 0.05 else { return nil }
-                    let deltaX = (face.depth * b.z - neighbor.depth * a.z) / determinant
-                    let deltaZ = (a.x * neighbor.depth - b.x * face.depth) / determinant
-                    guard hypot(deltaX, deltaZ) <= 3 * max(face.depth, neighbor.depth) else { return nil }
-                    return .init(x: x + deltaX, z: z + deltaZ)
+        }
+        let owners = Dictionary(ranges.enumerated().flatMap { owner, range in range.map { ($0, owner) } },
+                                uniquingKeysWith: { first, _ in first })
+        for index in walls.indices {
+            let face = faces[index], wall = face.interior
+            func joint(_ x: Double, _ z: Double) -> SurveyPoint? {
+                let point = SurveyPoint(x: x, z: z)
+                let adjacent = walls.indices.filter { candidate in
+                    guard candidate != index else { return false }
+                    let edge = walls[candidate]
+                    let gap = min(point.distance(to: .init(x: edge.x1, z: edge.z1)),
+                                  point.distance(to: .init(x: edge.x2, z: edge.z2)))
+                    return gap < (owners[index] == owners[candidate] ? 0.04 : 0.001)
                 }
-                let start = joint(wall.x1, wall.z1), end = joint(wall.x2, wall.z2)
-                faces[index].jointStart = start
-                faces[index].jointEnd = end
+                let sameRoom = adjacent.filter { owners[$0] == owners[index] }
+                let candidates = sameRoom.isEmpty ? adjacent : sameRoom
+                guard candidates.count == 1, let other = candidates.first else { return nil }
+                let neighbor = faces[other]
+                let a = face.outward, b = neighbor.outward
+                let determinant = a.x * b.z - a.z * b.x
+                guard abs(determinant) > 0.05 else { return nil }
+                let neighborDepth = neighbor.depth + (neighbor.interior.x1 - x) * b.x + (neighbor.interior.z1 - z) * b.z
+                let deltaX = (face.depth * b.z - neighborDepth * a.z) / determinant
+                let deltaZ = (a.x * neighborDepth - b.x * face.depth) / determinant
+                guard hypot(deltaX, deltaZ) <= 3 * max(face.depth, neighbor.depth) else { return nil }
+                return .init(x: x + deltaX, z: z + deltaZ)
             }
+            let start = joint(wall.x1, wall.z1), end = joint(wall.x2, wall.z2)
+            faces[index].jointStart = start
+            faces[index].jointEnd = end
         }
         return faces
     }

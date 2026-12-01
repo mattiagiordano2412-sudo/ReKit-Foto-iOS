@@ -591,6 +591,7 @@ struct SurveyCanvas: View {
     var wallSketchStart: SurveyPoint?
     var wallSketchFreeEnd = false
     var wallSketchPicked: ((SurveyPoint) -> Void)?
+    var wallJoinPicked: ((Int, SurveyPoint) -> Void)?
     @GestureState private var roomRotation = 0.0
     @State private var dimensionDrag: (key: String, direction: CGVector)?
     @State private var drag: CGSize = .zero
@@ -888,6 +889,15 @@ struct SurveyCanvas: View {
 
     private func pick(at location: CGPoint, size: CGSize) {
         guard let projection = fit(size) else { return }
+        if let wallJoinPicked {
+            let target = walls.indices.map { index -> (Int, CGFloat) in
+                let wall = walls[index]
+                let a = projection.point(wall.x1, wall.z1), b = projection.point(wall.x2, wall.z2)
+                return (index, Self.gap(location, a, b))
+            }.min { $0.1 < $1.1 }
+            if let target, target.1 <= 18 { wallJoinPicked(target.0, projection.world(location)) }
+            return
+        }
         if let candidates = wallSnapPoints {
             if wallSketchFreeEnd {
                 wallSketchPicked?(projection.world(location))
