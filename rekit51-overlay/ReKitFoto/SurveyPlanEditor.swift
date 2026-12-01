@@ -114,11 +114,16 @@ struct SurveyPlanEditor: View {
     private var selectedFurniture: [SurveyFurniture] { visibleObjects.filter { selectedObjects.contains($0.id) } }
 
     private var roomPolygons: [Int: [SurveyPoint]] {
-        (record.rooms ?? []).enumerated().reduce(into: [:]) { result, pair in
+        let faces = record.wallFaces
+        return (record.rooms ?? []).enumerated().reduce(into: [:]) { result, pair in
             let (index, room) = pair
             guard room.wallStart >= 0, room.wallStart <= record.walls.count, room.wallCount >= 3,
                   room.wallCount <= record.walls.count - room.wallStart else { return }
-            result[index] = SurveyOutline.corners(Array(record.walls[room.wallStart..<(room.wallStart + room.wallCount)]))
+            let indices = Array(room.wallStart..<(room.wallStart + room.wallCount))
+            let polygon = SurveyOutline.corners(indices.map { record.walls[$0] })
+            result[index] = polygon.isEmpty
+                ? SurveyOutline.closedCycle(walls: record.walls, required: indices, available: [], faces: faces)?.corners
+                : polygon
         }
     }
 
@@ -1100,6 +1105,7 @@ struct SurveyPlanEditor: View {
             guard length >= 0.01 else { error = "Tocca oltre lo spigolo, lungo la direzione della parete."; return }
             let index = selected
             let end = wallExtension == .corner ? point : SurveyPoint(x: start.x + ux * length, z: start.z + uz * length)
+            var selectedIndex = index
             update { plan in
                 if atStart {
                     plan.walls[index].x1 = end.x
@@ -1112,9 +1118,10 @@ struct SurveyPlanEditor: View {
                     plan.walls[index].z2 = end.z
                 }
                 updateRoomAreas(&plan)
+                selectedIndex = recoverClosedRooms(&plan, preferredWall: index) ?? index
             }
             cancelWallDrawing()
-            pickWall(index)
+            pickWall(selectedIndex)
             return
         }
         let end = wallExtension == .perpendicular ? wall.perpendicularEnd(from: start, toward: point) : point
@@ -1135,6 +1142,8 @@ struct SurveyPlanEditor: View {
         let wall = record.walls[index]
         let keptCuts = typed.filter { $0.wallIndex != index }.compactMap { $0.symbol(in: record.walls)?.cut }
         let removedCuts = typed.filter { $0.wallIndex == index }.compactMap { $0.symbol(in: record.walls)?.cut }
+        let nextWall = min(index, record.walls.count - 2)
+        var selectedIndex = nextWall
         update { plan in
             let walls = plan.walls
             plan.openings.removeAll { opening in
@@ -1172,88 +1181,106 @@ struct SurveyPlanEditor: View {
             }
             resetOpeningRanges(&plan)
             updateRoomAreas(&plan)
+            selectedIndex = recoverClosedRooms(&plan, preferredWall: nextWall) ?? nextWall
         }
         cancelWallDrawing()
         activeRoom = nil
-        pickWall(min(index, record.walls.count - 1))
+        pickWall(selectedIndex)
     }
 
     private func updateRoomAreas(_ plan: inout SurveyRecord) {
         let walls = plan.walls
+        let faces = plan.wallFaces
         plan.rooms = plan.rooms?.map { room in
             guard room.wallStart >= 0, room.wallStart <= walls.count, room.wallCount >= 0,
                   room.wallCount <= walls.count - room.wallStart else { return room }
             var updated = room
-            updated.areaM2 = closedArea(Array(walls[room.wallStart..<(room.wallStart + room.wallCount)]))
+            let indices = Array(room.wallStart..<(room.wallStart + room.wallCount))
+            updated.areaM2 = SurveyOutline.closedCycle(walls: walls, required: indices, available: [], faces: faces)?.area
             return updated
         }
         if plan.rooms?.isEmpty == false { refreshRoomArea(&plan) }
         else { plan.areaM2 = closedArea(walls) }
     }
 
-    // Room geometry is stored as a contiguous interval of wall indices.
+    // Keep room walls contiguous so geometry, room dragging and indexed annotations agree.
     private func recoverClosedRooms(_ plan: inout SurveyRecord, preferredWall: Int? = nil) -> Int? {
         var rooms = plan.rooms ?? []
         let covered = Set(plan.wallSections.flatMap { $0 })
         let free = plan.walls.indices.filter { !covered.contains($0) }
         guard !free.isEmpty else { return nil }
+        let faces = plan.wallFaces
 
         for index in rooms.indices {
             let room = rooms[index]
-            guard room.wallStart >= 0, room.wallStart <= plan.walls.count, room.wallCount >= 2,
+            guard room.wallStart >= 0, room.wallStart <= plan.walls.count, room.wallCount >= 1,
                   room.wallCount <= plan.walls.count - room.wallStart else { continue }
-            let end = room.wallStart + room.wallCount
-            let walls = Array(plan.walls[room.wallStart..<end])
-            guard closedArea(walls) == nil else { continue }
-            let candidates = preferredWall.map { free.contains($0) ? [$0] : [] } ?? free
-            for closing in candidates {
-                guard let area = closedArea(walls + [plan.walls[closing]]), area >= 0.1 else { continue }
-                if closing != end {
-                    var order = Array(plan.walls.indices)
-                    order.remove(at: closing)
-                    let destination = closing < end ? end - 1 : end
-                    order.insert(closing, at: destination)
-                    let positions = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
-                    plan.walls = order.map { plan.walls[$0] }
-                    func remap<Value>(_ values: [Int: Value]?) -> [Int: Value]? {
-                        values?.reduce(into: [:]) { result, pair in
-                            if let new = positions[pair.key] { result[new] = pair.value }
-                        }
-                    }
-                    plan.wallPhotos = remap(plan.wallPhotos)
-                    plan.wallThicknesses = remap(plan.wallThicknesses)
-                    plan.measuredWallHeights = remap(plan.measuredWallHeights)
-                    plan.editedWallHeights = remap(plan.editedWallHeights)
-                    plan.specifiedOpenings = plan.specifiedOpenings?.map { opening in
-                        var updated = opening
-                        updated.wallIndex = positions[opening.wallIndex] ?? opening.wallIndex
-                        return updated
-                    }
-                    plan.dimensionOffsets = plan.dimensionOffsets?.reduce(into: [:]) { result, pair in
-                        let key = pair.key
-                        if key.hasPrefix("wall:"), let old = Int(key.dropFirst(5)), let new = positions[old] {
-                            result["wall:\(new)"] = pair.value
-                        } else { result[key] = pair.value }
-                    }
-                    for roomIndex in rooms.indices {
-                        rooms[roomIndex].wallStart = positions[rooms[roomIndex].wallStart] ?? rooms[roomIndex].wallStart
-                    }
-                }
-                rooms[index].wallCount += 1
-                rooms[index].areaM2 = area
-                plan.rooms = rooms
-                refreshRoomArea(&plan)
-                return rooms[index].wallStart + rooms[index].wallCount - 1
+            let owned = Array(room.wallStart..<(room.wallStart + room.wallCount))
+            guard SurveyOutline.closedCycle(walls: plan.walls, required: owned, available: [], faces: faces) == nil,
+                  let cycle = SurveyOutline.closedCycle(walls: plan.walls, required: owned, available: free, faces: faces)
+            else { continue }
+            let added = cycle.indices.filter { !covered.contains($0) }
+            guard !added.isEmpty else { continue }
+            let addedSet = Set(added)
+            var order = plan.walls.indices.filter { !addedSet.contains($0) }
+            guard let end = order.firstIndex(of: owned[owned.count - 1]) else { continue }
+            order.insert(contentsOf: added, at: end + 1)
+            let positions = reorderWalls(&plan, order: order)
+            for roomIndex in rooms.indices {
+                rooms[roomIndex].wallStart = positions[rooms[roomIndex].wallStart] ?? rooms[roomIndex].wallStart
             }
+            rooms[index].wallCount += added.count
+            rooms[index].areaM2 = cycle.area
+            rooms[index].openingStart = nil
+            rooms[index].openingCount = nil
+            plan.rooms = rooms
+            refreshRoomArea(&plan)
+            return positions[preferredWall ?? added[0]]
         }
 
-        guard free.count >= 3, let first = free.first, free == Array(first..<plan.walls.count),
-              let area = closedArea(Array(plan.walls[first...])), area >= 0.1 else { return nil }
-        rooms.append(.init(name: "Locale \(rooms.count + 1)", wallStart: first, wallCount: free.count,
-                           method: "Disegno in pianta", areaM2: area))
-        plan.rooms = rooms
-        refreshRoomArea(&plan)
-        return preferredWall ?? free.last
+        let seeds = preferredWall.flatMap { free.contains($0) ? [$0] : nil } ?? free
+        for seed in seeds {
+            guard let cycle = SurveyOutline.closedCycle(walls: plan.walls, required: [seed],
+                                                        available: free.filter { $0 != seed }, faces: faces) else { continue }
+            let assigned = Set(cycle.indices)
+            let other = plan.walls.indices.filter { !assigned.contains($0) }
+            let positions = reorderWalls(&plan, order: other + cycle.indices)
+            for index in rooms.indices {
+                rooms[index].wallStart = positions[rooms[index].wallStart] ?? rooms[index].wallStart
+            }
+            rooms.append(.init(name: "Locale \(rooms.count + 1)", wallStart: other.count, wallCount: cycle.indices.count,
+                               method: "Disegno in pianta", areaM2: cycle.area))
+            plan.rooms = rooms
+            refreshRoomArea(&plan)
+            return positions[preferredWall ?? seed]
+        }
+        return nil
+    }
+
+    private func reorderWalls(_ plan: inout SurveyRecord, order: [Int]) -> [Int: Int] {
+        let positions = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
+        plan.walls = order.map { plan.walls[$0] }
+        func remap<Value>(_ values: [Int: Value]?) -> [Int: Value]? {
+            values?.reduce(into: [:]) { result, pair in
+                if let new = positions[pair.key] { result[new] = pair.value }
+            }
+        }
+        plan.wallPhotos = remap(plan.wallPhotos)
+        plan.wallThicknesses = remap(plan.wallThicknesses)
+        plan.measuredWallHeights = remap(plan.measuredWallHeights)
+        plan.editedWallHeights = remap(plan.editedWallHeights)
+        plan.specifiedOpenings = plan.specifiedOpenings?.map { opening in
+            var updated = opening
+            updated.wallIndex = positions[opening.wallIndex] ?? opening.wallIndex
+            return updated
+        }
+        plan.dimensionOffsets = plan.dimensionOffsets?.reduce(into: [:]) { result, pair in
+            let key = pair.key
+            if key.hasPrefix("wall:"), let old = Int(key.dropFirst(5)), let new = positions[old] {
+                result["wall:\(new)"] = pair.value
+            } else { result[key] = pair.value }
+        }
+        return positions
     }
 
     private func refreshRoomArea(_ plan: inout SurveyRecord) {
@@ -1389,7 +1416,8 @@ struct SurveyPlanEditor: View {
             Text("Trascina il locale per spostarlo. Trascina ↻ per ruotarlo.")
                 .font(.footnote).foregroundStyle(.secondary)
         } else {
-            Text("Tocca il locale da spostare.").font(.footnote).foregroundStyle(.secondary)
+            Text(roomPolygons.isEmpty ? "Chiudi il contorno per selezionare il locale." : "Tocca il locale da spostare.")
+                .font(.footnote).foregroundStyle(.secondary)
         }
         Button("Allinea locali") {
             guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }

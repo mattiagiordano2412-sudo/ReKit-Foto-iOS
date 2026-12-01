@@ -119,6 +119,23 @@ import Foundation
         precondition(roomSpacing.count == 1 && roomSpacing[0].value == 0 && roomSpacing[0].direction == -1)
         precondition(roomSpacing[0].wallAnchor == .init(x: 5, z: 2))
         precondition(roomSpacing[0].referenceAnchor == .init(x: 6, z: 2))
+        let replacedPerimeter = [
+            SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0),
+            SurveyWall(x1: 4, z1: 0, x2: 4, z2: 3),
+            SurveyWall(x1: 4, z1: 3, x2: 0, z2: 3),
+            SurveyWall(x1: 0, z1: 1, x2: 0, z2: 0),
+            SurveyWall(x1: 8, z1: 0, x2: 8, z2: 2),
+            SurveyWall(x1: 0, z1: 1, x2: 0, z2: 3)
+        ]
+        let restoredCycle = SurveyOutline.closedCycle(walls: replacedPerimeter, required: [0, 1, 2],
+                                                       available: [3, 4, 5])
+        precondition(restoredCycle?.indices == [0, 1, 2, 5, 3])
+        precondition(restoredCycle?.area == 12)
+        precondition(SurveyOutline.closedCycle(walls: replacedPerimeter, required: [0, 1, 2],
+                                               available: [3, 4]) == nil)
+        precondition(SurveyOutline.closedCycle(walls: replacedPerimeter, required: [4],
+                                               available: [0, 1, 2, 3, 5]) == nil)
+
         var lowered = roomFromSketch
         let triangles: [Float] = [
             0.19, 2.3, 0.19, 0.26, 2.3, 0.19, 0.19, 2.3, 0.26,

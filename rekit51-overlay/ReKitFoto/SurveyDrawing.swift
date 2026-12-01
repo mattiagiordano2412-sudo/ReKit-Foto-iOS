@@ -1992,6 +1992,82 @@ enum SurveyOpeningProfile {
 }
 
 enum SurveyOutline {
+    struct ClosedCycle {
+        let indices: [Int]
+        let corners: [SurveyPoint]
+        let area: Double
+    }
+
+    static func closedCycle(walls: [SurveyWall], required: [Int], available: [Int],
+                            faces: [SurveyWallFace] = []) -> ClosedCycle? {
+        guard let first = required.first ?? available.first else { return nil }
+        let mandatory = Set(required)
+        let candidates = required + available
+        guard candidates.count >= 3 else { return nil }
+
+        func end(_ wall: Int, _ side: Int) -> SurveyPoint {
+            let item = walls[wall]
+            return side == 0 ? .init(x: item.x1, z: item.z1) : .init(x: item.x2, z: item.z2)
+        }
+        let faceCorners = faces.map { $0.corners(of: $0.interior) }
+        func connected(_ lhs: Int, _ lhsSide: Int, _ rhs: Int, _ rhsSide: Int) -> Bool {
+            let a = end(lhs, lhsSide), b = end(rhs, rhsSide)
+            let gap = a.distance(to: b)
+            if gap < 0.10 { return true }
+            guard gap < 0.20, faceCorners.indices.contains(lhs), faceCorners.indices.contains(rhs) else { return false }
+            return a.distance(to: faceCorners[rhs][3 - rhsSide]) < 0.004
+                || b.distance(to: faceCorners[lhs][3 - lhsSide]) < 0.004
+        }
+        func midpoint(_ a: SurveyPoint, _ b: SurveyPoint) -> SurveyPoint {
+            .init(x: (a.x + b.x) / 2, z: (a.z + b.z) / 2)
+        }
+        func validated(_ points: [SurveyPoint]) -> Double? {
+            let edges = points.indices.map { index in
+                let a = points[index], b = points[(index + 1) % points.count]
+                return SurveyWall(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+            }
+            guard edges.allSatisfy({ $0.length >= 0.05 }) else { return nil }
+            for i in edges.indices {
+                for j in edges.indices where j > i + 1 && !(i == 0 && j == edges.count - 1) {
+                    if SurveySketch.crosses(edges[i], edges[j]) { return nil }
+                }
+            }
+            let area = abs(edges.reduce(0.0) { $0 + $1.x1 * $1.z2 - $1.x2 * $1.z1 }) / 2
+            return area >= 0.1 ? area : nil
+        }
+
+        var path = [first]
+        var used: Set<Int> = [first]
+        var joints: [SurveyPoint] = []
+        var best: ClosedCycle?
+        var visits = 0
+        func search(from tail: Int, side: Int) {
+            visits += 1
+            guard visits <= 8_192, path.count <= 256, path.count < (best?.indices.count ?? .max) else { return }
+            if path.count >= 3, mandatory.isSubset(of: used), connected(tail, side, first, 0) {
+                let points = [midpoint(end(tail, side), end(first, 0))] + joints
+                if let area = validated(points) {
+                    best = .init(indices: path, corners: points, area: area)
+                    return
+                }
+            }
+            for next in candidates where !used.contains(next) && walls[next].length >= 0.05 {
+                for entry in 0...1 where connected(tail, side, next, entry) {
+                    used.insert(next)
+                    path.append(next)
+                    joints.append(midpoint(end(tail, side), end(next, entry)))
+                    search(from: next, side: 1 - entry)
+                    joints.removeLast()
+                    path.removeLast()
+                    used.remove(next)
+                }
+            }
+        }
+        guard walls[first].length >= 0.05 else { return nil }
+        search(from: first, side: 1)
+        return best
+    }
+
     static func corners(_ walls: [SurveyWall]) -> [SurveyPoint] {
         guard let first = walls.first else { return [] }
         let start = SurveyPoint(x: first.x1, z: first.z1)
