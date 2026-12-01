@@ -21,6 +21,11 @@ struct SurveyPlanEditor: View {
     @State private var replaceFurniture = false
     @State private var insertFurniture = false
     @State private var activeRoom: Int?
+    @State private var adjacentRoom: Int?
+    @State private var showRoomAlignment = false
+    @State private var alignmentWall = 0
+    @State private var alignmentReference = 0
+    @State private var openingToDelete: SurveyOpening?
     @State private var activeWall: Int?
     @State private var editRoom = false
     @State private var roomTitle = ""
@@ -139,7 +144,9 @@ struct SurveyPlanEditor: View {
                 }
                 planCanvas
                 if dragMode == .furniture || !selectedFurniture.isEmpty { furnitureActions }
-                if let activeRoom, let rooms = record.rooms, rooms.indices.contains(activeRoom) {
+                if dragMode == .rooms {
+                    roomPlacementControls
+                } else if let activeRoom, let rooms = record.rooms, rooms.indices.contains(activeRoom) {
                     Button {
                         roomIndex = activeRoom
                         roomTitle = rooms[activeRoom].name
@@ -256,10 +263,25 @@ struct SurveyPlanEditor: View {
                         }
                 }.presentationDetents([.medium, .large])
             }
+            .sheet(isPresented: $showRoomAlignment) { roomAlignmentForm }
+            .confirmationDialog("Eliminare questa apertura?", isPresented: Binding(
+                get: { openingToDelete != nil }, set: { if !$0 { openingToDelete = nil } }),
+                titleVisibility: .visible, presenting: openingToDelete) { entry in
+                    Button("Elimina " + entry.kind.rawValue.lowercased(), role: .destructive) {
+                        if let index = typed.firstIndex(where: { $0.id == entry.id }) {
+                            deleteOpenings(IndexSet(integer: index))
+                        }
+                        openingToDelete = nil
+                    }
+            }
             .sheet(item: $wallQuote) { quote in
                 NavigationStack {
                     Form {
-                        LabeledContent("Parete da modificare", value: String(quote.wall + 1))
+                        LabeledContent(dragMode == .rooms ? "Parete del locale da spostare" : "Parete da modificare",
+                                       value: String(quote.wall + 1))
+                        if dragMode == .rooms {
+                            Text("La quota sposta l’intero locale.").font(.footnote).foregroundStyle(.secondary)
+                        }
                         LabeledContent("Parete di riferimento", value: String(quote.reference + 1))
                         if quote.kind == .angle {
                             TextField("Angolo (°)", text: $wallQuoteValue).keyboardType(.decimalPad)
@@ -402,7 +424,9 @@ struct SurveyPlanEditor: View {
                      wallQuotes: wallQuotes, wallQuotePicked: openWallQuote,
                      openingWidthPicked: { if dragMode != .pan { opening = $0 } },
                      dimensionOffsets: record.dimensionOffsets ?? [:],
-                     dimensionMoved: dragMode == .dimensions ? moveDimension : nil)
+                     dimensionMoved: dragMode == .dimensions ? moveDimension : nil,
+                     rotationCenter: roomRotationCenter,
+                     roomRotated: rotateActiveRoom)
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .accessibilityElement(children: .contain).accessibilityIdentifier("surveyEditorCanvas")
     }
@@ -416,6 +440,13 @@ struct SurveyPlanEditor: View {
 
     private var wallQuotes: [SurveyWallQuote] {
         guard dragMode != .pan else { return [] }
+        if dragMode == .rooms {
+            guard let center = roomRotationCenter, let moving = activeRange,
+                  let fixed = wallRange(for: adjacentRoom) else { return [] }
+            return moving.flatMap { index in
+                SurveyWallQuote.distances(walls: record.walls, selected: index, range: fixed, movingRoomCenter: center)
+            }
+        }
         var quotes = showWallAngles
             ? SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: nil) : []
         if let activeWall, record.walls.indices.contains(activeWall) {
@@ -429,7 +460,7 @@ struct SurveyPlanEditor: View {
     }
 
     private func openWallQuote(_ quote: SurveyWallQuote) {
-        pickWall(quote.wall)
+        if dragMode != .rooms { pickWall(quote.wall) }
         inlineMeasure = false
         measureFocused = false
         wallQuoteValue = quote.value.formatted(.number.grouping(.never).precision(.fractionLength(0...4)))
@@ -438,15 +469,25 @@ struct SurveyPlanEditor: View {
     }
 
     private func applyWallQuote(_ quote: SurveyWallQuote) {
-        let allowed = quote.kind == .angle ? 1.0...359.0 : 0.09...100.0
+        let allowed = quote.kind == .angle ? 1.0...359.0 : (dragMode == .rooms ? 0.0...100.0 : 0.09...100.0)
         guard let value = number(wallQuoteValue), allowed.contains(value),
               record.walls.indices.contains(quote.wall) else {
-            wallQuoteError = quote.kind == .angle ? "Inserisci un angolo tra 1° e 359°." : "Inserisci una distanza tra 0,09 e 100 m."
+            wallQuoteError = quote.kind == .angle ? "Inserisci un angolo tra 1° e 359°."
+                : (dragMode == .rooms ? "Inserisci una distanza tra 0 e 100 m." : "Inserisci una distanza tra 0,09 e 100 m.")
             return
         }
         selected = quote.wall
         let wall = record.walls[selected]
         if abs(value - quote.value) < 0.0001 { wallQuote = nil; return }
+        if dragMode == .rooms, quote.kind == .distance {
+            guard activeRange?.contains(quote.wall) == true, wall.length > 0.09 else { return }
+            let shift = (quote.value - value) * quote.direction
+            let dx = -(wall.z2 - wall.z1) / wall.length * shift
+            let dz = (wall.x2 - wall.x1) / wall.length * shift
+            transformRoom(angle: 0, from: (0, 0), to: (dx, dz))
+            wallQuote = nil
+            return
+        }
         let changed: Bool
         switch quote.kind {
         case .angle:
@@ -505,17 +546,16 @@ struct SurveyPlanEditor: View {
             if multiSelect, selectedObjects.contains(item.id) { selectedObjects.remove(item.id) }
             else { selectedObjects.insert(item.id) }
         case .room(let index):
-            roomIndex = index
-            activeRoom = index
+            selectMovingRoom(index)
         }
     }
 
     private func canDrag(_ target: SurveyCanvas.Target) -> Bool {
         guard dragMode != .pan else { return false }
         switch target {
-        case .wall(let index): return dragMode == .walls || activeWall == index
-        case .opening(let entry): return dragMode == .openings || activeOpeningID == entry.id
-        case .furniture(let item): return dragMode == .furniture || selectedObjects.contains(item.id)
+        case .wall(let index): return dragMode == .walls || (dragMode != .rooms && activeWall == index)
+        case .opening(let entry): return dragMode == .openings || (dragMode != .rooms && activeOpeningID == entry.id)
+        case .furniture(let item): return dragMode == .furniture || (dragMode != .rooms && selectedObjects.contains(item.id))
         case .room(let index): return dragMode == .rooms || activeRoom == index
         case .dimension, .diagonal: return false
         }
@@ -674,7 +714,10 @@ struct SurveyPlanEditor: View {
             HStack {
                 Text(entry.kind.rawValue).font(.subheadline.weight(.semibold))
                 Spacer()
-                Button("Libreria e misure") { opening = entry }
+                Button("Misure") { opening = entry }
+                Button(role: .destructive) { openingToDelete = entry } label: {
+                    Image(systemName: "trash").accessibilityLabel("Elimina apertura")
+                }
                 Button { offsetFocus = nil; distoTarget = .opening } label: {
                     Image(systemName: "ruler").accessibilityLabel("Quota temporanea con DISTO")
                 }
@@ -837,8 +880,7 @@ struct SurveyPlanEditor: View {
             if !selectedObjects.contains(object.id) { selectedObjects = [object.id] }
             changeFurniture { $0.transformed(originX: -offset.x, originZ: -offset.z) }
         case .room(let index):
-            roomIndex = index
-            activeRoom = index
+            selectMovingRoom(index)
             placeRoom(offset)
         case .dimension, .diagonal: break
         }
@@ -879,17 +921,107 @@ struct SurveyPlanEditor: View {
         return SurveyOpening(wallIndex: selected, offset: (free.0 + free.1 - usable) / 2, width: usable)
     }
 
-    private var activeRange: Range<Int>? {
-        guard let rooms = record.rooms, rooms.indices.contains(roomIndex) else { return nil }
-        let room = rooms[roomIndex]
+    private var activeRange: Range<Int>? { wallRange(for: roomIndex) }
+
+    private func wallRange(for index: Int?) -> Range<Int>? {
+        guard let index, let rooms = record.rooms, rooms.indices.contains(index) else { return nil }
+        let room = rooms[index]
         guard room.wallStart >= 0, room.wallCount > 0, room.wallStart + room.wallCount <= record.walls.count else { return nil }
         return room.wallStart..<(room.wallStart + room.wallCount)
+    }
+
+    private func selectMovingRoom(_ index: Int) {
+        let changed = activeRoom != index
+        roomIndex = index
+        activeRoom = index
+        guard changed || adjacentRoom == nil, let rooms = record.rooms,
+              rooms.indices.contains(index), let origin = rooms[index].center(in: record.walls) else { return }
+        adjacentRoom = rooms.indices.filter { $0 != index }.compactMap { other -> (Int, Double)? in
+            guard let center = rooms[other].center(in: record.walls) else { return nil }
+            return (other, hypot(center.0 - origin.0, center.1 - origin.1))
+        }.min { $0.1 < $1.1 }?.0
+    }
+
+    private var roomRotationCenter: SurveyPoint? {
+        guard dragMode == .rooms, let index = activeRoom, let rooms = record.rooms, rooms.indices.contains(index),
+              let center = rooms[index].center(in: record.walls) else { return nil }
+        return .init(x: center.0, z: center.1)
+    }
+
+    private func rotateActiveRoom(_ angle: Double) {
+        guard let center = roomRotationCenter, abs(angle) >= 0.001 else { return }
+        transformRoom(angle: angle, from: (center.x, center.z), to: (center.x, center.z))
+    }
+
+    @ViewBuilder private var roomPlacementControls: some View {
+        if let rooms = record.rooms, let activeRoom, rooms.indices.contains(activeRoom) {
+            HStack {
+                Text(rooms[activeRoom].name).lineLimit(1)
+                Spacer()
+                if rooms.count > 1 {
+                    Menu {
+                        ForEach(rooms.indices.filter { $0 != activeRoom }, id: \.self) { index in
+                            Button { adjacentRoom = index } label: {
+                                if adjacentRoom == index { Label(rooms[index].name, systemImage: "checkmark") }
+                                else { Text(rooms[index].name) }
+                            }
+                        }
+                    } label: { Label("Riferimento", systemImage: "scope") }
+                    .accessibilityValue(adjacentRoom.flatMap { rooms.indices.contains($0) ? rooms[$0].name : nil } ?? "")
+                    Button("Allinea locali") {
+                        guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }
+                        alignmentWall = moving.first ?? 0
+                        alignmentReference = fixed.first ?? 0
+                        showRoomAlignment = true
+                    }.buttonStyle(.bordered)
+                }
+            }.padding(.horizontal, 10)
+            Text("Trascina il locale per spostarlo. Trascina ↻ per ruotarlo.")
+                .font(.footnote).foregroundStyle(.secondary)
+        } else {
+            Text("Tocca un locale per selezionarlo.").font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var roomAlignmentForm: some View {
+        NavigationStack {
+            Form {
+                Picker("Parete del locale da allineare", selection: $alignmentWall) {
+                    ForEach(Array(activeRange ?? 0..<0), id: \.self) { index in
+                        Text("Parete \(index + 1) · \(SurveyCanvas.measure(record.walls[index].length))").tag(index)
+                    }
+                }
+                Picker("Parete di riferimento", selection: $alignmentReference) {
+                    ForEach(Array(wallRange(for: adjacentRoom) ?? 0..<0), id: \.self) { index in
+                        Text("Parete \(index + 1) · \(SurveyCanvas.measure(record.walls[index].length))").tag(index)
+                    }
+                }
+                Text("Le due pareti vengono portate sullo stesso filo. Puoi poi far scorrere il locale lungo quel filo.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            .navigationTitle("Allinea locali")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Annulla") { showRoomAlignment = false } }
+                ToolbarItem(placement: .confirmationAction) { Button("Allinea", action: alignRooms) }
+            }
+        }.presentationDetents([.medium, .large])
+    }
+
+    private func alignRooms() {
+        guard activeRange?.contains(alignmentWall) == true,
+              wallRange(for: adjacentRoom)?.contains(alignmentReference) == true,
+              let alignment = SurveyWall.alignment(on: record.walls[alignmentReference], moving: record.walls[alignmentWall])
+        else { return }
+        transformRoom(angle: alignment.angle, from: (alignment.origin.x, alignment.origin.z),
+                      to: (alignment.destination.x, alignment.destination.z))
+        showRoomAlignment = false
     }
 
     private func placeRoom(_ offset: SurveyPoint) {
         guard let local = activeRange else { return }
         let moving = Array(record.walls[local])
-        let fixed = record.walls.enumerated().filter { !local.contains($0.offset) }.map(\.element)
+        let fixed = wallRange(for: adjacentRoom).map { Array(record.walls[$0]) }
+            ?? record.walls.enumerated().filter { !local.contains($0.offset) }.map(\.element)
         let spacing = min(1, max(0, number(thickness) ?? 0.15))
         let snapped = SurveySketch.snappedOffset(moving: moving, fixed: fixed, offset: offset, spacing: spacing)
         transformRoom(angle: 0, from: (0, 0), to: (snapped.x, snapped.z))
@@ -1182,10 +1314,28 @@ struct SurveyPlanEditor: View {
 
     private func deleteOpenings(_ offsets: IndexSet) {
         let removed = offsets.map { typed[$0] }
-        let cuts = removed.compactMap { $0.symbol(in: record.walls)?.cut }
+        if removed.contains(where: { $0.id == activeOpeningID }) {
+            activeOpeningID = nil
+            offsetFocus = nil
+        }
+        let indices = removed.reduce(into: Set<Int>()) { indices, opening in
+            guard let cut = opening.symbol(in: record.walls)?.cut else { return }
+            let room = record.rooms?.first { room in
+                opening.wallIndex >= room.wallStart && opening.wallIndex - room.wallStart < room.wallCount
+            }
+            let range = room.flatMap { room -> Range<Int>? in
+                guard let start = room.openingStart, let count = room.openingCount,
+                      start >= 0, start <= record.openings.count, count >= 0,
+                      count <= record.openings.count - start else { return nil }
+                return start..<(start + count)
+            } ?? record.openings.indices
+            if let index = range.first(where: { !indices.contains($0) && sameCut(cut, record.openings[$0]) }) {
+                indices.insert(index)
+            }
+        }
         update { plan in
             plan.specifiedOpenings?.removeAll { item in removed.contains { $0.id == item.id } }
-            plan.openings.removeAll { line in cuts.contains { sameCut($0, line) } }
+            for index in indices.sorted(by: >) { plan.openings.remove(at: index) }
             resetOpeningRanges(&plan)
         }
     }
@@ -1230,8 +1380,12 @@ struct SurveyPlanEditor: View {
 
     private func transformRoom(angle: Double, from: (Double, Double), to: (Double, Double)) {
         guard let rooms = record.rooms, rooms.indices.contains(roomIndex) else { return }
-        let room = rooms[roomIndex], range = room.wallStart..<(room.wallStart + room.wallCount)
+        guard let range = activeRange else { return }
+        let room = rooms[roomIndex]
         let localWalls = Array(record.walls[range])
+        let classifiedCuts = typed.compactMap { entry in
+            entry.symbol(in: record.walls).map { (wall: entry.wallIndex, cut: $0.cut) }
+        }
         func point(_ x: Double, _ z: Double) -> (Double, Double) {
             let px = x - from.0, pz = z - from.1
             return (to.0 + px * cos(angle) - pz * sin(angle), to.1 + px * sin(angle) + pz * cos(angle))
@@ -1245,9 +1399,11 @@ struct SurveyPlanEditor: View {
             let exact = room.openingStart.flatMap { start in room.openingCount.map { start..<(start + $0) } }
             for index in plan.openings.indices {
                 let opening = plan.openings[index]
-                if exact?.contains(index) ?? localWalls.contains(where: { $0.openingInterval(opening) != nil }) {
-                    plan.openings[index] = transform(opening)
-                }
+                let classified = classifiedCuts.filter { sameCut($0.cut, opening) }
+                let belongs = classified.isEmpty
+                    ? localWalls.contains { $0.openingInterval(opening) != nil }
+                    : classified.allSatisfy { range.contains($0.wall) }
+                if exact?.contains(index) ?? belongs { plan.openings[index] = transform(opening) }
             }
             for index in (plan.meshes ?? []).indices {
                 guard let mesh = plan.meshes?[index], mesh.roomIndex == roomIndex else { continue }

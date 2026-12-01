@@ -45,6 +45,20 @@ struct SurveyWall: Codable {
     }
 }
 
+extension SurveyWall {
+    static func alignment(on fixed: SurveyWall, moving: SurveyWall)
+        -> (angle: Double, origin: SurveyPoint, destination: SurveyPoint)? {
+        guard fixed.length > 0.09, moving.length > 0.09 else { return nil }
+        let ux = (fixed.x2 - fixed.x1) / fixed.length, uz = (fixed.z2 - fixed.z1) / fixed.length
+        let delta = atan2(uz, ux) - atan2(moving.z2 - moving.z1, moving.x2 - moving.x1)
+        let angle = atan2(sin(2 * delta), cos(2 * delta)) / 2
+        let origin = SurveyPoint(x: (moving.x1 + moving.x2) / 2, z: (moving.z1 + moving.z2) / 2)
+        let along = (origin.x - fixed.x1) * ux + (origin.z - fixed.z1) * uz
+        let destination = SurveyPoint(x: fixed.x1 + ux * along, z: fixed.z1 + uz * along)
+        return (angle, origin, destination)
+    }
+}
+
 struct SurveyWallFace {
     let interior: SurveyWall
     let outward: SurveyPoint
@@ -146,6 +160,8 @@ struct SurveyWallQuote: Identifiable {
     let label: SurveyPoint
     let value: Double
     let direction: Double
+    var wallAnchor: SurveyPoint? = nil
+    var referenceAnchor: SurveyPoint? = nil
     var id: String { "\(kind)-\(wall)-\(reference)" }
 
     static func angles(walls: [SurveyWall], sections: [Range<Int>], selected: Int?) -> [Self] {
@@ -184,7 +200,8 @@ struct SurveyWallQuote: Identifiable {
         return quotes
     }
 
-    static func distances(walls: [SurveyWall], selected: Int, range: Range<Int>) -> [Self] {
+    static func distances(walls: [SurveyWall], selected: Int, range: Range<Int>,
+                          movingRoomCenter: SurveyPoint? = nil) -> [Self] {
         let wall = walls[selected]
         guard wall.length > 0.09 else { return [] }
         let ux = (wall.x2 - wall.x1) / wall.length, uz = (wall.z2 - wall.z1) / wall.length
@@ -196,16 +213,24 @@ struct SurveyWallQuote: Identifiable {
             let along = (reference.x1 - wall.x1) * ux + (reference.z1 - wall.z1) * uz
             let end = along + dx * ux + dz * uz
             let lo = max(0, min(along, end)), hi = min(wall.length, max(along, end))
-            guard hi - lo > 0.09 else { continue }
+            guard hi - lo > 0.09 || movingRoomCenter != nil else { continue }
             let t = (lo + hi) / 2
             let pivot = SurveyPoint(x: wall.x1 + t * ux, z: wall.z1 + t * uz)
             let fraction = (t - along) / (end - along)
             let fixed = SurveyPoint(x: reference.x1 + fraction * dx, z: reference.z1 + fraction * dz)
             let gap = (fixed.x - pivot.x) * -uz + (fixed.z - pivot.z) * ux
-            guard abs(gap) > 0.08 else { continue }
-            let side: Double = gap > 0 ? 1 : -1
-            quotes.append(.init(kind: .distance, wall: selected, reference: j, pivot: pivot,
-                                label: fixed, value: abs(gap), direction: side))
+            guard abs(gap) > 0.08 || movingRoomCenter != nil else { continue }
+            let interior = movingRoomCenter.map { ($0.x - pivot.x) * -uz + ($0.z - pivot.z) * ux } ?? 0
+            let side: Double = abs(gap) > 0.001 ? (gap > 0 ? 1 : -1) : (interior >= 0 ? -1 : 1)
+            var quote = Self(kind: .distance, wall: selected, reference: j, pivot: pivot,
+                             label: fixed, value: abs(gap), direction: side)
+            if hi < lo {
+                let edge = min(wall.length, max(0, t))
+                let ref = min(1, max(0, fraction))
+                quote.wallAnchor = .init(x: wall.x1 + edge * ux, z: wall.z1 + edge * uz)
+                quote.referenceAnchor = .init(x: reference.x1 + ref * dx, z: reference.z1 + ref * dz)
+            }
+            quotes.append(quote)
         }
         return quotes
     }

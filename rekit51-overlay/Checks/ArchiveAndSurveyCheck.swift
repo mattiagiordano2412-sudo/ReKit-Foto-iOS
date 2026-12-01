@@ -102,6 +102,20 @@ import Foundation
         precondition(steppedQuotes.map(\.reference) == [1, 2])
         precondition(steppedQuotes.map(\.value) == [4, 6])
         precondition(steppedQuotes.map(\.label) == [.init(x: 4, z: 1.5), .init(x: 6, z: 5)])
+        let fixedWall = SurveyWall(x1: 0, z1: 2, x2: 5, z2: 2)
+        let tiltedWall = SurveyWall(x1: 8, z1: 4, x2: 11, z2: 8)
+        let alignment = SurveyWall.alignment(on: fixedWall, moving: tiltedWall)!
+        let dx = tiltedWall.x2 - tiltedWall.x1, dz = tiltedWall.z2 - tiltedWall.z1
+        let rotatedX = dx * cos(alignment.angle) - dz * sin(alignment.angle)
+        let rotatedZ = dx * sin(alignment.angle) + dz * cos(alignment.angle)
+        precondition(abs(rotatedZ) < 0.0001 && abs(rotatedX - tiltedWall.length) < 0.0001)
+        precondition(alignment.destination == .init(x: 9.5, z: 2))
+        let touching = SurveyWall(x1: 6, z1: 2, x2: 9, z2: 2)
+        let roomSpacing = SurveyWallQuote.distances(walls: [fixedWall, touching], selected: 0, range: 1..<2,
+                                                  movingRoomCenter: .init(x: 2, z: 3))
+        precondition(roomSpacing.count == 1 && roomSpacing[0].value == 0 && roomSpacing[0].direction == -1)
+        precondition(roomSpacing[0].wallAnchor == .init(x: 5, z: 2))
+        precondition(roomSpacing[0].referenceAnchor == .init(x: 6, z: 2))
         var lowered = roomFromSketch
         let triangles: [Float] = [
             0.19, 2.3, 0.19, 0.26, 2.3, 0.19, 0.19, 2.3, 0.26,

@@ -585,6 +585,9 @@ struct SurveyCanvas: View {
     var openingWidthPicked: ((SurveyOpening) -> Void)?
     var dimensionOffsets: [String: Double] = [:]
     var dimensionMoved: ((String, Double) -> Void)?
+    var rotationCenter: SurveyPoint?
+    var roomRotated: ((Double) -> Void)?
+    @GestureState private var roomRotation = 0.0
     @State private var dimensionDrag: (key: String, direction: CGVector)?
     @State private var drag: CGSize = .zero
     @State private var pan: CGSize = .zero
@@ -611,6 +614,8 @@ struct SurveyCanvas: View {
                 guard let projection = fit(size) else { return }
                 let point = projection.point
                 let wallFaces = faces
+                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
+                projection.drawGrid(context, size: size)
                 if let selectedRoom, let polygon = roomPolygons[selectedRoom], let first = polygon.first {
                     var fill = Path()
                     fill.move(to: point(first.x, first.z))
@@ -618,8 +623,21 @@ struct SurveyCanvas: View {
                     fill.closeSubpath()
                     context.fill(fill, with: .color(rekitBlue.opacity(0.14)))
                 }
-                context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
-                projection.drawGrid(context, size: size)
+                if abs(roomRotation) > 0.001, let draggingWalls, let center = rotationCenter {
+                    let preview = Path { path in
+                        func rotated(_ x: Double, _ z: Double) -> CGPoint {
+                            let dx = x - center.x, dz = z - center.z
+                            return point(center.x + dx * cos(roomRotation) - dz * sin(roomRotation),
+                                         center.z + dx * sin(roomRotation) + dz * cos(roomRotation))
+                        }
+                        for index in draggingWalls {
+                            let wall = walls[index]
+                            path.move(to: rotated(wall.x1, wall.z1))
+                            path.addLine(to: rotated(wall.x2, wall.z2))
+                        }
+                    }
+                    context.stroke(preview, with: .color(rekitBlue), lineWidth: 3)
+                }
                 if movingRoom == selectedRoom, movingRoom != nil, let draggingWalls {
                     var moving = Path()
                     for index in draggingWalls where walls.indices.contains(index) {
@@ -746,6 +764,14 @@ struct SurveyCanvas: View {
                             Path { path in
                                 path.move(to: start)
                                 path.addLine(to: end)
+                                if let anchor = quote.wallAnchor {
+                                    path.move(to: projection.point(anchor.x, anchor.z))
+                                    path.addLine(to: start)
+                                }
+                                if let anchor = quote.referenceAnchor {
+                                    path.move(to: projection.point(anchor.x, anchor.z))
+                                    path.addLine(to: end)
+                                }
                                 let angle = atan2(end.y - start.y, end.x - start.x)
                                 for point in [start, end] {
                                     let dx = 5 * sin(angle), dy = 5 * cos(angle)
@@ -770,8 +796,43 @@ struct SurveyCanvas: View {
                     }
                 }
             }
+            .overlay {
+                if let projection = fit(proxy.size), let center = rotationCenter,
+                   let selectedRoom, let polygon = roomPolygons[selectedRoom] {
+                    roomRotationHandle(center: center, polygon: polygon, projection: projection, size: proxy.size)
+                }
+            }
             .onChange(of: viewportReset) { _ in scale = 1; pan = .zero }
         }.frame(minHeight: 250).accessibilityLabel("Planimetria quotata")
+    }
+
+    private func roomRotationHandle(center: SurveyPoint, polygon: [SurveyPoint],
+                                    projection: Projection, size: CGSize) -> some View {
+        let pivot = projection.point(center.x, center.z)
+        let top = polygon.map { projection.point($0.x, $0.z).y }.min() ?? pivot.y
+        let handle = CGPoint(x: min(size.width - 22, max(22, pivot.x)), y: max(24, top - 26))
+        let arm = CGVector(dx: handle.x - pivot.x, dy: handle.y - pivot.y)
+        func angle(_ translation: CGSize) -> Double {
+            let change = atan2(arm.dy + translation.height, arm.dx + translation.width) - atan2(arm.dy, arm.dx)
+            return Double(atan2(sin(change), cos(change)))
+        }
+        return Image(systemName: "arrow.clockwise")
+            .font(.system(size: 16, weight: .semibold))
+            .foregroundStyle(.white)
+            .frame(width: 38, height: 38)
+            .background(rekitBlue, in: Circle())
+            .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                .updating($roomRotation) { value, state, _ in state = angle(value.translation) }
+                .onEnded { roomRotated?(angle($0.translation)) })
+            .accessibilityLabel("Ruota locale")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: roomRotated?(.pi / 36)
+                case .decrement: roomRotated?(-.pi / 36)
+                @unknown default: break
+                }
+            }
+            .position(handle)
     }
 
     private func move(start: CGPoint, translation: CGPoint, state: UIGestureRecognizer.State, fingers: Int, size: CGSize) {
