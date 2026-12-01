@@ -587,6 +587,11 @@ struct SurveyCanvas: View {
     var dimensionMoved: ((String, Double) -> Void)?
     var rotationCenter: SurveyPoint?
     var roomRotated: ((Double) -> Void)?
+    var preservesRoomViewport = false
+    var roomPressEnabled = false
+    var alignmentWalls: [Int]? = nil
+    var alignmentSource: Int? = nil
+    var alignmentWallPicked: ((Int) -> Void)?
     var wallSnapPoints: [SurveyPoint]?
     var wallSketchStart: SurveyPoint?
     var wallSketchFreeEnd = false
@@ -599,7 +604,8 @@ struct SurveyCanvas: View {
     @State private var scale = 1.0
     @State private var movingRoom: Int?
     @State private var dragTarget: Target?
-    @State private var dragOrigin: CGPoint?
+    @State private var dragSession: (start: CGPoint, fingers: Int, roomPress: Bool)?
+    @State private var roomViewportWalls: [SurveyWall]?
     @State private var panning = false
 
     private var faces: [SurveyWallFace] {
@@ -607,10 +613,11 @@ struct SurveyCanvas: View {
     }
 
     private func fit(_ size: CGSize) -> Projection? {
-        Projection(walls: walls, size: size,
-                   angle: interactiveViewport ? Projection.angle(walls, size: size) : 0,
-                   zoom: scale, pan: CGSize(width: pan.width + (panning ? drag.width : 0),
-                                            height: pan.height + (panning ? drag.height : 0)))
+        let frameWalls = roomViewportWalls ?? walls
+        return Projection(walls: frameWalls, size: size,
+                          angle: interactiveViewport ? Projection.angle(frameWalls, size: size) : 0,
+                          zoom: scale, pan: CGSize(width: pan.width + (panning ? drag.width : 0),
+                                                   height: pan.height + (panning ? drag.height : 0)))
     }
 
     var body: some View {
@@ -622,9 +629,14 @@ struct SurveyCanvas: View {
                 context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
                 projection.drawGrid(context, size: size)
                 if let selectedRoom, let polygon = roomPolygons[selectedRoom], let first = polygon.first {
+                    let offset = movingRoom == selectedRoom ? drag : .zero
+                    func vertex(_ pointOnPlan: SurveyPoint) -> CGPoint {
+                        let screen = point(pointOnPlan.x, pointOnPlan.z)
+                        return CGPoint(x: screen.x + offset.width, y: screen.y + offset.height)
+                    }
                     var fill = Path()
-                    fill.move(to: point(first.x, first.z))
-                    for vertex in polygon.dropFirst() { fill.addLine(to: point(vertex.x, vertex.z)) }
+                    fill.move(to: vertex(first))
+                    for pointOnPlan in polygon.dropFirst() { fill.addLine(to: vertex(pointOnPlan)) }
                     fill.closeSubpath()
                     context.fill(fill, with: .color(rekitBlue.opacity(0.14)))
                 }
@@ -735,9 +747,14 @@ struct SurveyCanvas: View {
                 if interactiveViewport || targetPicked != nil || wallPicked != nil || openingPicked != nil {
                     SurveyCanvasGestures(
                         allowsSingleFingerPan: singleFingerViewportPan,
+                        canPressRoom: { roomToPress(at: $0, size: proxy.size) != nil },
                         tap: { pick(at: $0, size: proxy.size) },
                         drag: { start, translation, state, fingers in
                             move(start: start, translation: translation, state: state, fingers: fingers, size: proxy.size)
+                        },
+                        roomDrag: { start, translation, state in
+                            move(start: start, translation: translation, state: state, fingers: 1,
+                                 size: proxy.size, roomPress: true)
                         },
                         zoom: { value, location in
                             guard interactiveViewport, value.isFinite, value > 0 else { return }
@@ -817,12 +834,38 @@ struct SurveyCanvas: View {
                 }
             }
             .overlay {
+                if let projection = fit(proxy.size), let alignmentWalls {
+                    Canvas { context, _ in
+                        func stroke(_ index: Int, color: Color, width: CGFloat) {
+                            guard walls.indices.contains(index) else { return }
+                            let wall = walls[index]
+                            let line = Path { path in
+                                path.move(to: projection.point(wall.x1, wall.z1))
+                                path.addLine(to: projection.point(wall.x2, wall.z2))
+                            }
+                            context.stroke(line, with: .color(color), lineWidth: width)
+                        }
+                        for index in alignmentWalls {
+                            stroke(index, color: rekitBlue.opacity(0.65), width: 4)
+                        }
+                        if let alignmentSource { stroke(alignmentSource, color: .orange, width: 5) }
+                    }.allowsHitTesting(false)
+                }
+            }
+            .overlay {
                 if let projection = fit(proxy.size), let center = rotationCenter,
+                   alignmentWalls == nil, movingRoom == nil,
                    let selectedRoom, let polygon = roomPolygons[selectedRoom] {
                     roomRotationHandle(center: center, polygon: polygon, projection: projection, size: proxy.size)
                 }
             }
-            .onChange(of: viewportReset) { _ in scale = 1; pan = .zero }
+            .onAppear { if preservesRoomViewport { roomViewportWalls = walls } }
+            .onChange(of: preservesRoomViewport) { keep in roomViewportWalls = keep ? walls : nil }
+            .onChange(of: viewportReset) { _ in
+                scale = 1
+                pan = .zero
+                if preservesRoomViewport { roomViewportWalls = walls }
+            }
         }.frame(minHeight: 250).accessibilityLabel("Planimetria quotata")
     }
 
@@ -855,24 +898,34 @@ struct SurveyCanvas: View {
             .position(handle)
     }
 
-    private func move(start: CGPoint, translation: CGPoint, state: UIGestureRecognizer.State, fingers: Int, size: CGSize) {
+    private func roomToPress(at location: CGPoint, size: CGSize) -> Target? {
+        guard roomPressEnabled, let projection = fit(size),
+              let room = roomHit(at: projection.world(location)), dragAllowed?(.room(room)) == true else { return nil }
+        return .room(room)
+    }
+
+    private func move(start: CGPoint, translation: CGPoint, state: UIGestureRecognizer.State, fingers: Int,
+                      size: CGSize, roomPress: Bool = false) {
         if state == .began {
-            guard let projection = fit(size) else { return }
-            dragOrigin = start
-            dimensionDrag = fingers == 1 && dimensionMoved != nil
+            guard dragSession == nil, let projection = fit(size) else { return }
+            let pressedRoom = roomPress ? roomToPress(at: start, size: size) : nil
+            if roomPress, pressedRoom == nil { return }
+            dragSession = (start, fingers, roomPress)
+            dimensionDrag = !roomPress && fingers == 1 && dimensionMoved != nil
                 ? dimensionHandle(at: start, projection: projection) : nil
             if dimensionDrag != nil { return }
-            let hit = fingers == 1 ? target(at: start, projection: projection, forDrag: true) : nil
+            let hit = roomPress ? pressedRoom : (fingers == 1 && !roomPressEnabled && alignmentWalls == nil
+                ? target(at: start, projection: projection, forDrag: true) : nil)
             dragTarget = hit.flatMap { dragAllowed?($0) == true ? $0 : nil }
             if case .room(let index)? = dragTarget { movingRoom = index; targetPicked?(.room(index)) }
             panning = dragTarget == nil && interactiveViewport
         }
-        guard dragOrigin != nil else { return }
+        guard let session = dragSession, session.roomPress == roomPress, session.fingers == fingers else { return }
         drag = CGSize(width: translation.x, height: translation.y)
         guard state == .ended || state == .cancelled || state == .failed else { return }
-        let origin = dragOrigin ?? start
+        let origin = session.start
         let target = dragTarget, shouldPan = panning, dimension = dimensionDrag
-        drag = .zero; dragTarget = nil; movingRoom = nil; dragOrigin = nil; panning = false; dimensionDrag = nil
+        drag = .zero; dragTarget = nil; movingRoom = nil; dragSession = nil; panning = false; dimensionDrag = nil
         guard state == .ended else { return }
         if let dimension, let projection = fit(size) {
             let delta = (translation.x * dimension.direction.dx + translation.y * dimension.direction.dy) / projection.scale
@@ -881,6 +934,7 @@ struct SurveyCanvas: View {
         } else if shouldPan {
             pan.width += translation.x; pan.height += translation.y
         } else if let target, let projection = fit(size) {
+            if roomPress, hypot(translation.x, translation.y) < 3 { return }
             let a = projection.world(origin)
             let b = projection.world(CGPoint(x: origin.x + translation.x, y: origin.y + translation.y))
             onElementDrag?(target, .init(x: b.x - a.x, z: b.z - a.z))
@@ -889,6 +943,14 @@ struct SurveyCanvas: View {
 
     private func pick(at location: CGPoint, size: CGSize) {
         guard let projection = fit(size) else { return }
+        if let alignmentWalls {
+            let target = alignmentWalls.filter { walls.indices.contains($0) }.map { index in
+                let wall = walls[index]
+                return (index, Self.gap(location, projection.point(wall.x1, wall.z1), projection.point(wall.x2, wall.z2)))
+            }.min { $0.1 < $1.1 }
+            if let target, target.1 <= 18 { alignmentWallPicked?(target.0) }
+            return
+        }
         if let wallJoinPicked {
             let target = walls.indices.map { index -> (Int, CGFloat) in
                 let wall = walls[index]
@@ -967,7 +1029,7 @@ struct SurveyCanvas: View {
                 candidates.append((.furniture(item), 0))
             }
         }
-        for (id, polygon) in roomPolygons.sorted(by: { $0.key < $1.key }) where SurveyOutline.contains(world, in: polygon) {
+        if let id = roomHit(at: world) {
             candidates.append((.room(id), 0))
         }
         let fallback: [Target.Kind] = [.dimension, .opening, .furniture, .wall, .room]
@@ -975,6 +1037,15 @@ struct SurveyCanvas: View {
             if let match = candidates.filter({ $0.0.kind == kind && (!forDrag || dragAllowed?($0.0) == true) }).min(by: { $0.1 < $1.1 }) { return match.0 }
         }
         return nil
+    }
+
+    private func roomHit(at point: SurveyPoint) -> Int? {
+        if let selectedRoom, let polygon = roomPolygons[selectedRoom], SurveyOutline.contains(point, in: polygon) {
+            return selectedRoom
+        }
+        return roomPolygons.keys.sorted().first { index in
+            roomPolygons[index].map { SurveyOutline.contains(point, in: $0) } ?? false
+        }
     }
 
     private func facesForHit(_ index: Int) -> SurveyWallFace? {
@@ -1199,8 +1270,10 @@ struct SurveyCanvas: View {
 
 private struct SurveyCanvasGestures: UIViewRepresentable {
     let allowsSingleFingerPan: Bool
+    var canPressRoom: (CGPoint) -> Bool
     var tap: (CGPoint) -> Void
     var drag: (CGPoint, CGPoint, UIGestureRecognizer.State, Int) -> Void
+    var roomDrag: (CGPoint, CGPoint, UIGestureRecognizer.State) -> Void
     var zoom: (CGFloat, CGPoint) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -1216,7 +1289,13 @@ private struct SurveyCanvasGestures: UIViewRepresentable {
         double.maximumNumberOfTouches = 2
         let pinch = UIPinchGestureRecognizer(target: coordinator, action: #selector(Coordinator.pinch(_:)))
         let tap = UITapGestureRecognizer(target: coordinator, action: #selector(Coordinator.tap(_:)))
-        let gestures: [UIGestureRecognizer] = allowsSingleFingerPan ? [single, double, pinch, tap] : [double, pinch, tap]
+        let hold = UILongPressGestureRecognizer(target: coordinator, action: #selector(Coordinator.hold(_:)))
+        hold.minimumPressDuration = 0.35
+        hold.allowableMovement = 8
+        single.require(toFail: hold)
+        tap.require(toFail: hold)
+        let gestures: [UIGestureRecognizer] = allowsSingleFingerPan
+            ? [single, double, pinch, tap, hold] : [double, pinch, tap, hold]
         for gesture in gestures {
             gesture.delegate = coordinator
             surface.addGestureRecognizer(gesture)
@@ -1228,8 +1307,17 @@ private struct SurveyCanvasGestures: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var callbacks: SurveyCanvasGestures
+        private var heldRoomOrigin: CGPoint?
+        private var heldRoomTranslation = CGPoint.zero
 
         init(_ callbacks: SurveyCanvasGestures) { self.callbacks = callbacks }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            if gestureRecognizer is UILongPressGestureRecognizer {
+                return callbacks.canPressRoom(touch.location(in: gestureRecognizer.view))
+            }
+            return true
+        }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                                shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
@@ -1252,6 +1340,26 @@ private struct SurveyCanvasGestures: UIViewRepresentable {
             let delta = gesture.translation(in: gesture.view), location = gesture.location(in: gesture.view)
             let start = CGPoint(x: location.x - delta.x, y: location.y - delta.y)
             callbacks.drag(start, delta, gesture.state, gesture.minimumNumberOfTouches)
+        }
+
+        @objc func hold(_ gesture: UILongPressGestureRecognizer) {
+            let location = gesture.location(in: gesture.view)
+            switch gesture.state {
+            case .began:
+                guard callbacks.canPressRoom(location) else { return }
+                heldRoomOrigin = location
+                heldRoomTranslation = .zero
+                UISelectionFeedbackGenerator().selectionChanged()
+                callbacks.roomDrag(location, .zero, .began)
+            case .changed, .ended, .cancelled, .failed:
+                guard let start = heldRoomOrigin else { return }
+                if gesture.numberOfTouches > 0 {
+                    heldRoomTranslation = CGPoint(x: location.x - start.x, y: location.y - start.y)
+                }
+                if gesture.state != .changed { heldRoomOrigin = nil }
+                callbacks.roomDrag(start, heldRoomTranslation, gesture.state)
+            default: break
+            }
         }
     }
 }

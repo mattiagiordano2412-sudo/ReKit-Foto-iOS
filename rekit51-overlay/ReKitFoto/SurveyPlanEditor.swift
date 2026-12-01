@@ -20,6 +20,10 @@ struct SurveyPlanEditor: View {
     private enum WallExtension: String, CaseIterable {
         case straight = "In linea", perpendicular = "A 90°", corner = "A uno spigolo"
     }
+    private enum RoomAlignment {
+        case source
+        case reference(Int)
+    }
     @State private var extendingWall = false
     @State private var wallExtension = WallExtension.perpendicular
     @State private var wallToDelete: Int?
@@ -36,6 +40,7 @@ struct SurveyPlanEditor: View {
     @State private var insertFurniture = false
     @State private var activeRoom: Int?
     @State private var adjacentRoom: Int?
+    @State private var roomAlignment: RoomAlignment?
     @State private var showRoomAlignment = false
     @State private var alignmentWall = 0
     @State private var alignmentReference = 0
@@ -306,6 +311,7 @@ struct SurveyPlanEditor: View {
             }
             .onChange(of: dragMode) { _ in
                 cancelWallDrawing()
+                roomAlignment = nil
                 activeOpeningID = nil
                 activeWall = nil
                 activeRoom = nil
@@ -523,6 +529,11 @@ struct SurveyPlanEditor: View {
                      dimensionMoved: dragMode == .dimensions && !drawingWall && !joiningWalls ? moveDimension : nil,
                      rotationCenter: roomRotationCenter,
                      roomRotated: rotateActiveRoom,
+                     preservesRoomViewport: dragMode == .rooms,
+                     roomPressEnabled: dragMode == .rooms && roomAlignment == nil && !drawingWall && !joiningWalls,
+                     alignmentWalls: roomAlignmentWalls,
+                     alignmentSource: roomAlignmentSource,
+                     alignmentWallPicked: pickRoomAlignmentWall,
                      wallSnapPoints: drawingWall ? wallSnapPoints : nil,
                      wallSketchStart: newWallStart,
                      wallSketchFreeEnd: newWallStart != nil && (extendingWall ? wallExtension != .corner : perpendicularWall),
@@ -540,7 +551,7 @@ struct SurveyPlanEditor: View {
     }
 
     private var wallQuotes: [SurveyWallQuote] {
-        guard dragMode != .pan, !drawingWall, !joiningWalls else { return [] }
+        guard dragMode != .pan, !drawingWall, !joiningWalls, roomAlignment == nil else { return [] }
         if dragMode == .rooms {
             guard let center = roomRotationCenter, let moving = activeRange,
                   let fixed = wallRange(for: adjacentRoom) else { return [] }
@@ -628,7 +639,7 @@ struct SurveyPlanEditor: View {
         if !multiSelect { selectedObjects.removeAll() }
         activeWall = nil
         activeOpeningID = nil
-        activeRoom = nil
+        if target.kind != .room { activeRoom = nil }
         inlineMeasure = false
         measureFocused = false
         switch target {
@@ -1054,6 +1065,7 @@ struct SurveyPlanEditor: View {
     }
 
     private func beginWallDrawing() {
+        roomAlignment = nil
         activeWall = nil
         activeRoom = nil
         activeOpeningID = nil
@@ -1400,7 +1412,11 @@ struct SurveyPlanEditor: View {
             changeFurniture { $0.transformed(originX: -offset.x, originZ: -offset.z) }
         case .room(let index):
             selectMovingRoom(index)
-            placeRoom(offset)
+            if dragMode == .rooms {
+                transformRoom(angle: 0, from: (0, 0), to: (offset.x, offset.z))
+            } else {
+                placeRoom(offset)
+            }
         case .dimension, .diagonal: break
         }
     }
@@ -1472,8 +1488,57 @@ struct SurveyPlanEditor: View {
         transformRoom(angle: angle, from: (center.x, center.z), to: (center.x, center.z))
     }
 
+    private var roomAlignmentSource: Int? {
+        if case .reference(let source)? = roomAlignment { return source }
+        return nil
+    }
+
+    private var roomAlignmentWalls: [Int]? {
+        switch roomAlignment {
+        case .source?:
+            return Array(activeRange ?? 0..<0).filter { record.walls[$0].length > 0.09 }
+        case .reference?:
+            return (record.rooms ?? []).indices.filter { $0 != activeRoom }.flatMap { index in
+                Array(wallRange(for: index) ?? 0..<0).filter { record.walls[$0].length > 0.09 }
+            }
+        case nil:
+            return nil
+        }
+    }
+
+    private func pickRoomAlignmentWall(_ index: Int) {
+        switch roomAlignment {
+        case .source?:
+            guard activeRange?.contains(index) == true else { return }
+            roomAlignment = .reference(index)
+        case .reference(let source)?:
+            guard let rooms = record.rooms,
+                  let referenceRoom = rooms.indices.first(where: { $0 != activeRoom && wallRange(for: $0)?.contains(index) == true })
+            else { return }
+            adjacentRoom = referenceRoom
+            alignmentWall = source
+            alignmentReference = index
+            alignRooms()
+        case nil:
+            break
+        }
+    }
+
     @ViewBuilder private var roomPlacementControls: some View {
-        if let rooms = record.rooms, let activeRoom, rooms.indices.contains(activeRoom) {
+        if let roomAlignment {
+            Text(roomAlignmentSource == nil ? "Tocca una parete del locale da spostare." : "Tocca una parete dell’altro locale.")
+                .font(.footnote).foregroundStyle(.secondary)
+            HStack {
+                Button("Annulla") { self.roomAlignment = nil }
+                Button("Scegli dall’elenco") {
+                    guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }
+                    if case .reference(let source) = roomAlignment { alignmentWall = source }
+                    else { alignmentWall = moving.lowerBound }
+                    alignmentReference = fixed.lowerBound
+                    showRoomAlignment = true
+                }.disabled(wallRange(for: adjacentRoom) == nil)
+            }.buttonStyle(.bordered)
+        } else if let rooms = record.rooms, let activeRoom, rooms.indices.contains(activeRoom) {
             HStack {
                 Text(rooms[activeRoom].name).lineLimit(1)
                 Spacer()
@@ -1490,20 +1555,18 @@ struct SurveyPlanEditor: View {
 
                 }
             }.padding(.horizontal, 10)
-            Text("Trascina il locale per spostarlo. Trascina ↻ per ruotarlo.")
+            Text("Tieni premuto il locale e trascinalo. Usa ↻ per ruotarlo.")
                 .font(.footnote).foregroundStyle(.secondary)
         } else {
-            Text(roomPolygons.isEmpty ? "Chiudi il contorno per selezionare il locale." : "Tocca il locale da spostare.")
+            Text(roomPolygons.isEmpty ? "Chiudi il contorno per selezionare il locale." : "Tieni premuto dentro un locale e trascinalo.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
-        Button("Allinea locali") {
-            guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }
-            alignmentWall = moving.first ?? 0
-            alignmentReference = fixed.first ?? 0
-            showRoomAlignment = true
-        }.buttonStyle(.bordered)
-            .disabled(activeRoom == nil || wallRange(for: adjacentRoom) == nil)
-            .accessibilityHint("Seleziona in pianta il locale da spostare e un locale di riferimento.")
+        if roomAlignment == nil {
+            Button("Allinea locali") { roomAlignment = .source }
+                .buttonStyle(.bordered)
+                .disabled(activeRoom == nil || wallRange(for: adjacentRoom) == nil || drawingWall || joiningWalls)
+                .accessibilityHint("Scegli in pianta una parete per ciascun locale.")
+        }
     }
 
     private var roomAlignmentForm: some View {
@@ -1537,6 +1600,7 @@ struct SurveyPlanEditor: View {
         else { return }
         transformRoom(angle: alignment.angle, from: (alignment.origin.x, alignment.origin.z),
                       to: (alignment.destination.x, alignment.destination.z))
+        roomAlignment = nil
         showRoomAlignment = false
     }
 
@@ -1627,6 +1691,7 @@ struct SurveyPlanEditor: View {
         activeOpeningID = nil
         activeWall = nil
         activeRoom = nil
+        roomAlignment = nil
         selectedObjects.removeAll()
         if !record.walls.indices.contains(selected) { selected = 0 }
         error = ""
