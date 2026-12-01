@@ -1,4 +1,4 @@
-name: ReKit iPhone build 72
+name: ReKit iPhone build 73
 
 on:
   workflow_dispatch:
@@ -79,8 +79,8 @@ jobs:
           app="$RUNNER_TEMP/ReKitProducts/ReKitFoto.app"
           info="$app/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" = it.rekit.foto
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info")" = 72
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" = 2.10.30
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info")" = 73
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" = 2.10.31
           xcrun lipo "$app/ReKitFoto" -verify_arch arm64
           for file in ReKitFoto/SurveyAssets/Library/*; do
             cmp "$file" "$app/SurveyAssets/Library/$(basename "$file")"
@@ -91,11 +91,11 @@ jobs:
           stage="$RUNNER_TEMP/package"
           mkdir -p "$stage/Payload" "$GITHUB_WORKSPACE/artifacts"
           ditto "$app" "$stage/Payload/ReKitFoto.app"
-          ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-2.10.30-build72.ipa"
+          ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-2.10.31-build73.ipa"
           (cd "$stage" && zip -qry "$ipa" Payload)
           unzip -tq "$ipa"
       - uses: actions/upload-artifact@v4
         with:
-          name: ReKit-Foto-iPhone-2.10.30-build72
+          name: ReKit-Foto-iPhone-2.10.31-build73
           path: artifacts/*.ipa
           if-no-files-found: error

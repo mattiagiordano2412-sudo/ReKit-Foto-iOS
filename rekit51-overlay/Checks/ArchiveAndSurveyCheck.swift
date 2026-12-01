@@ -201,7 +201,7 @@ import Foundation
             + footprint(x: 3.846, z: 0.08, width: 3, depth: 1.41)
         let legacyDoors = [
             SurveyOpening(wallIndex: 1, kind: .door, offset: 0.29, width: 0.91, height: 2.1, sill: 0),
-            SurveyOpening(wallIndex: 7, kind: .door, offset: 0.28, width: 0.87, height: 2.1, sill: 0),
+            SurveyOpening(wallIndex: 7, kind: .door, offset: 0.26, width: 0.87, height: 2.1, sill: 0),
             SurveyOpening(wallIndex: 4, kind: .window, offset: 1.1, width: 0.82, height: 1, sill: 0.9)
         ]
         let legacyRooms: [SurveySpace] = [
@@ -212,14 +212,34 @@ import Foundation
             walls: legacyWalls, openings: legacyDoors.compactMap { $0.symbol(in: legacyWalls)?.cut },
             areaM2: 10.03, method: "roomplan-lidar-house", calibration: nil, rooms: legacyRooms,
             specifiedOpenings: legacyDoors)
-        precondition(savedLidar.wallPresentation.entries.count == 3)
         savedLidar.mergedRoomPlacementVerified = true
+        let beforeRegistration = savedLidar.wallPresentation
+        precondition(beforeRegistration.entries.count == 3 && beforeRegistration.shared.isEmpty)
+        precondition(beforeRegistration.hasVisibleSpan(1) && beforeRegistration.hasVisibleSpan(7))
+        savedLidar = savedLidar.restoringMergedRoomPositions()
         let reread = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(savedLidar))
         let recoveredPresentation = reread.wallPresentation
-        precondition(recoveredPresentation.shared.count == 1 && recoveredPresentation.shared.first?.inferred == true)
+        precondition(recoveredPresentation.shared.count == 1 && recoveredPresentation.shared.first?.coincident == true)
         precondition(recoveredPresentation.hasVisibleSpan(1) && !recoveredPresentation.hasVisibleSpan(7))
         precondition(recoveredPresentation.entries.filter { $0.kind.isDoor }.map(\.id) == [legacyDoors[0].id])
-        precondition(recoveredPresentation.openings.count == 2 && reread.walls[7].x1 == 3.846)
+        precondition(recoveredPresentation.openings.count == 2)
+        precondition(abs(reread.walls[7].x1 - 4) < 0.000001 && abs(reread.walls[7].x2 - 4) < 0.000001)
+        precondition(abs(reread.walls[4].x2 - legacyWalls[4].x2 - 0.154) < 0.000001)
+        for section in partitions {
+            for i in section {
+                for j in section {
+                    let before = hypot(legacyWalls[i].x1 - legacyWalls[j].x1, legacyWalls[i].z1 - legacyWalls[j].z1)
+                    let after = hypot(reread.walls[i].x1 - reread.walls[j].x1, reread.walls[i].z1 - reread.walls[j].z1)
+                    precondition(abs(before - after) < 0.000001)
+                }
+            }
+        }
+        let firstCenter = (reread.openings[0].z1 + reread.openings[0].z2) / 2
+        let otherCenter = (reread.openings[1].z1 + reread.openings[1].z2) / 2
+        precondition(abs(firstCenter - otherCenter) < 0.000001)
+        precondition(abs(reread.openings[1].length - 0.87) < 0.000001)
+        let reopened = reread.restoringMergedRoomPositions()
+        precondition(abs(reopened.walls[4].x2 - reread.walls[4].x2) < 0.000001)
         precondition(recoveredPresentation.openingIDs(includingCopiesOf: [legacyDoors[0].id])
             == Set(legacyDoors.prefix(2).map(\.id)))
         var movedDoor = legacyDoors[0]
@@ -231,6 +251,12 @@ import Foundation
         precondition(savedLidar.wallPresentation.faces[1].depth == 0.28 && !savedLidar.wallPresentation.hasVisibleSpan(7))
         for index in 4..<8 { savedLidar.walls[index] = savedLidar.walls[index].transformed(originX: -0.60) }
         precondition(savedLidar.wallPresentation.shared.isEmpty)
+
+        var partialScan = reread
+        for index in 4..<8 { partialScan.walls[index] = partialScan.walls[index].transformed(originZ: -0.20) }
+        let partialScanView = partialScan.wallPresentation
+        precondition(partialScanView.hasVisibleSpan(7) && !partialScanView.shared.isEmpty)
+        precondition(abs((partialScanView.pieces(for: 7, cuts: []).first?.length ?? 0) - 0.19) < 0.000001)
 
         let firstRoom = footprint(x: 0, z: 0, width: 4, depth: 3)
         let shortRoom = footprint(x: 4, z: 0.4, width: 2.2, depth: 2.6)

@@ -564,7 +564,8 @@ struct SurveyPlanEditor: View {
         #if DEBUG && targetEnvironment(simulator)
         let doors = presentation.entries.filter { $0.kind.isDoor }.count
         let hidden = record.walls.indices.filter { !presentation.hasVisibleSpan($0) }.count
-        return canvas.accessibilityValue("\(hidden) pareti nascoste, \(doors) porte")
+        let registered = presentation.shared.filter(\.coincident).count
+        return canvas.accessibilityValue("\(hidden) pareti nascoste, \(doors) porte, \(registered) muri coincidenti")
         #else
         return canvas
         #endif
@@ -835,7 +836,7 @@ struct SurveyPlanEditor: View {
         }
         let presentation = record.wallPresentation
         let face = presentation.faces[selected]
-        let exactLinks = presentation.shared.filter { !$0.inferred }
+        let exactLinks = presentation.shared.filter { !$0.coincident }
         let linked = exactLinks.compactMap { $0.other(than: selected) }
         let sharedFaces = presentation.shared.compactMap { $0.other(than: selected) }
         func setDepths(_ plan: inout SurveyRecord) {

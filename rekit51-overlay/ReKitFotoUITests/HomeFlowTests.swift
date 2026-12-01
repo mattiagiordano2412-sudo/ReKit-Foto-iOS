@@ -117,7 +117,7 @@ final class HomeFlowTests: XCTestCase {
             reveal(edit, in: app)
             edit.tap()
             XCTAssertTrue(canvas.waitForExistence(timeout: 8))
-            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1 pareti nascoste, 1 porte"),
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", "1 pareti nascoste, 1 porte, 1 muri coincidenti"),
                                                   object: canvas)
             XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 8), .completed, "Editor: \(String(describing: canvas.value))")
             attachScreenshot(app, name: "Rilievo LiDAR salvato – \(attempt + 1)")

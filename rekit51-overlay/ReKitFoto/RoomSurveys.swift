@@ -271,7 +271,7 @@ struct RoomSurveysView: View {
         let displaced = SurveyRoomPlacement.Pose(angle: 0.02, x: -3.2, z: 0.45)
         let doors = [
             SurveyOpening(wallIndex: 1, kind: .door, offset: 0.29, width: 0.91),
-            SurveyOpening(wallIndex: 7, kind: .door, offset: 0.28, width: 0.87)
+            SurveyOpening(wallIndex: 7, kind: .door, offset: 0.26, width: 0.87)
         ]
         let walls = first + second.map(displaced.wall)
         let rooms: [SurveySpace] = [
