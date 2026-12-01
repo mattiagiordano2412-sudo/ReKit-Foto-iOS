@@ -19,6 +19,7 @@ struct SurveyPlanEditor: View {
     @State private var confirmFurnitureDeletion = false
     @State private var drawingWall = false
     @State private var newWallStart: SurveyPoint?
+    @State private var newWallThickness = "0,15"
     @State private var multiSelect = false
     @State private var previewModel: URL?
     @State private var replaceFurniture = false
@@ -147,11 +148,15 @@ struct SurveyPlanEditor: View {
                     temporaryOffsets(entry)
                 }
                 if drawingWall {
-                    HStack {
-                        Text(newWallStart == nil ? "Tocca lo spigolo di partenza." : "Tocca lo spigolo di arrivo.")
-                            .font(.subheadline)
-                        Spacer()
-                        Button("Annulla", action: cancelWallDrawing)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(newWallStart == nil ? "Tocca lo spigolo di partenza." : "Tocca lo spigolo di arrivo.")
+                                .font(.subheadline)
+                            Spacer()
+                            Button("Annulla", action: cancelWallDrawing)
+                        }
+                        DistoDistanceField(title: "Spessore parete (m)", text: $newWallThickness, connection: disto,
+                                           identifier: "surveyNewWallThickness")
                     }.padding(.horizontal, 10).padding(.vertical, 4)
                 }
                 planCanvas
@@ -967,6 +972,7 @@ struct SurveyPlanEditor: View {
         inlineMeasure = false
         measureFocused = false
         newWallStart = nil
+        newWallThickness = "0,15"
         drawingWall = true
     }
 
@@ -984,8 +990,17 @@ struct SurveyPlanEditor: View {
             error = "Esiste già una parete tra questi spigoli."
             return
         }
+        guard let depth = number(newWallThickness), (0.02...2).contains(depth) else {
+            error = "Inserisci uno spessore tra 0,02 e 2 m."
+            return
+        }
         let index = record.walls.count
-        update { $0.walls.append(wall) }
+        update { plan in
+            plan.walls.append(wall)
+            var depths = plan.wallThicknesses ?? [:]
+            depths[index] = depth
+            plan.wallThicknesses = depths
+        }
         cancelWallDrawing()
         pickWall(index)
     }
