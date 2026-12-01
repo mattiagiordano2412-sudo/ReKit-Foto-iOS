@@ -538,6 +538,68 @@ private struct SurveyReview: View {
     }
 }
 
+enum SurveyEditGlyph: Shape {
+    case move, rotate, align, corner, extend
+
+    static let touchSize: CGFloat = 48
+
+    func path(in rect: CGRect) -> Path {
+        let unit = min(rect.width, rect.height) / 24
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.midX + (x - 12) * unit, y: rect.midY + (y - 12) * unit)
+        }
+        var path = Path()
+        func line(_ points: [(CGFloat, CGFloat)]) {
+            guard let first = points.first else { return }
+            path.move(to: point(first.0, first.1))
+            for (x, y) in points.dropFirst() { path.addLine(to: point(x, y)) }
+        }
+        switch self {
+        case .move:
+            line([(12, 4), (12, 9)])
+            line([(9, 6), (12, 3), (15, 6)])
+            line([(12, 15), (12, 20)])
+            line([(9, 18), (12, 21), (15, 18)])
+            line([(4, 12), (9, 12)])
+            line([(6, 9), (3, 12), (6, 15)])
+            line([(15, 12), (20, 12)])
+            line([(18, 9), (21, 12), (18, 15)])
+            line([(12, 10), (14, 12), (12, 14), (10, 12), (12, 10)])
+        case .rotate:
+            path.move(to: point(5, 9))
+            path.addQuadCurve(to: point(6, 18), control: point(2, 14))
+            path.addQuadCurve(to: point(18, 19), control: point(11, 23))
+            path.addQuadCurve(to: point(19, 7), control: point(24, 14))
+            line([(14, 8), (19, 6), (21, 11)])
+            path.addEllipse(in: CGRect(origin: point(11, 12), size: CGSize(width: 2 * unit, height: 2 * unit)))
+        case .align:
+            line([(5, 3), (5, 21)])
+            line([(11, 8), (21, 8)])
+            line([(12, 5), (9, 8), (12, 11)])
+            line([(11, 16), (18, 16)])
+            line([(12, 13), (9, 16), (12, 19)])
+        case .corner:
+            line([(3, 8), (16, 8), (16, 21)])
+            line([(16, 3), (16, 5)])
+            line([(19, 8), (21, 8)])
+            line([(12, 12), (12, 16)])
+            line([(8, 12), (12, 12)])
+        case .extend:
+            line([(3, 13), (11, 13)])
+            line([(12.5, 13), (17.5, 13)])
+            line([(15, 10), (18, 13), (15, 16)])
+            line([(21, 5), (21, 21)])
+        }
+        return path
+    }
+
+    func icon(size: CGFloat = 22) -> some View {
+        stroke(style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
+    }
+}
+
 struct SurveyCanvas: View {
     let walls: [SurveyWall]
     let openings: [SurveyWall]
@@ -598,6 +660,7 @@ struct SurveyCanvas: View {
     var wallSketchPicked: ((SurveyPoint) -> Void)?
     var wallJoinPicked: ((Int, SurveyPoint) -> Void)?
     @GestureState private var roomRotation = 0.0
+    @GestureState private var roomHandleDrag: CGSize? = nil
     @State private var dimensionDrag: (key: String, direction: CGVector)?
     @State private var drag: CGSize = .zero
     @State private var pan: CGSize = .zero
@@ -626,13 +689,13 @@ struct SurveyCanvas: View {
                 guard let projection = fit(size) else { return }
                 let point = projection.point
                 let wallFaces = faces
+                let roomOffset = roomHandleDrag ?? (movingRoom != nil ? drag : .zero)
                 context.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
                 projection.drawGrid(context, size: size)
                 if let selectedRoom, let polygon = roomPolygons[selectedRoom], let first = polygon.first {
-                    let offset = movingRoom == selectedRoom ? drag : .zero
                     func vertex(_ pointOnPlan: SurveyPoint) -> CGPoint {
                         let screen = point(pointOnPlan.x, pointOnPlan.z)
-                        return CGPoint(x: screen.x + offset.width, y: screen.y + offset.height)
+                        return CGPoint(x: screen.x + roomOffset.width, y: screen.y + roomOffset.height)
                     }
                     var fill = Path()
                     fill.move(to: vertex(first))
@@ -655,13 +718,13 @@ struct SurveyCanvas: View {
                     }
                     context.stroke(preview, with: .color(rekitBlue), lineWidth: 3)
                 }
-                if movingRoom == selectedRoom, movingRoom != nil, let draggingWalls {
+                if roomOffset != .zero, let draggingWalls {
                     var moving = Path()
                     for index in draggingWalls where walls.indices.contains(index) {
                         let wall = walls[index]
                         let a = point(wall.x1, wall.z1), b = point(wall.x2, wall.z2)
-                        moving.move(to: CGPoint(x: a.x + drag.width, y: a.y + drag.height))
-                        moving.addLine(to: CGPoint(x: b.x + drag.width, y: b.y + drag.height))
+                        moving.move(to: CGPoint(x: a.x + roomOffset.width, y: a.y + roomOffset.height))
+                        moving.addLine(to: CGPoint(x: b.x + roomOffset.width, y: b.y + roomOffset.height))
                     }
                     context.stroke(moving, with: .color(rekitBlue), lineWidth: 4)
                 }
@@ -856,7 +919,7 @@ struct SurveyCanvas: View {
                 if let projection = fit(proxy.size), let center = rotationCenter,
                    alignmentWalls == nil, movingRoom == nil,
                    let selectedRoom, let polygon = roomPolygons[selectedRoom] {
-                    roomRotationHandle(center: center, polygon: polygon, projection: projection, size: proxy.size)
+                    roomHandles(room: selectedRoom, center: center, polygon: polygon, projection: projection, size: proxy.size)
                 }
             }
             .onAppear { if preservesRoomViewport { roomViewportWalls = walls } }
@@ -869,33 +932,63 @@ struct SurveyCanvas: View {
         }.frame(minHeight: 250).accessibilityLabel("Planimetria quotata")
     }
 
-    private func roomRotationHandle(center: SurveyPoint, polygon: [SurveyPoint],
-                                    projection: Projection, size: CGSize) -> some View {
+    private func roomHandles(room: Int, center: SurveyPoint, polygon: [SurveyPoint],
+                             projection: Projection, size: CGSize) -> some View {
         let pivot = projection.point(center.x, center.z)
         let top = polygon.map { projection.point($0.x, $0.z).y }.min() ?? pivot.y
-        let handle = CGPoint(x: min(size.width - 22, max(22, pivot.x)), y: max(24, top - 26))
-        let arm = CGVector(dx: handle.x - pivot.x, dy: handle.y - pivot.y)
+        let half = SurveyEditGlyph.touchSize / 2
+        let spacing = SurveyEditGlyph.touchSize + 8
+        let groupX = min(size.width - half - spacing / 2 - 4, max(half + spacing / 2 + 4, pivot.x))
+        let y = min(size.height - half - 4, max(half + 4, top - half - 9))
+        let moveHandle = CGPoint(x: groupX - spacing / 2, y: y)
+        let rotateHandle = CGPoint(x: groupX + spacing / 2, y: y)
+        let arm = CGVector(dx: rotateHandle.x - pivot.x, dy: rotateHandle.y - pivot.y)
         func angle(_ translation: CGSize) -> Double {
             let change = atan2(arm.dy + translation.height, arm.dx + translation.width) - atan2(arm.dy, arm.dx)
             return Double(atan2(sin(change), cos(change)))
         }
-        return Image(systemName: "arrow.clockwise")
-            .font(.system(size: 16, weight: .semibold))
-            .foregroundStyle(.white)
-            .frame(width: 38, height: 38)
-            .background(rekitBlue, in: Circle())
-            .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
-                .updating($roomRotation) { value, state, _ in state = angle(value.translation) }
-                .onEnded { roomRotated?(angle($0.translation)) })
-            .accessibilityLabel("Ruota locale")
-            .accessibilityAdjustableAction { direction in
-                switch direction {
-                case .increment: roomRotated?(.pi / 36)
-                case .decrement: roomRotated?(-.pi / 36)
-                @unknown default: break
+        func move(_ translation: CGSize) {
+            let a = projection.world(.zero)
+            let b = projection.world(CGPoint(x: translation.width, y: translation.height))
+            onElementDrag?(.room(room), .init(x: b.x - a.x, z: b.z - a.z))
+        }
+        return ZStack {
+            roomHandle(.move)
+                .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                    .updating($roomHandleDrag) { value, state, _ in state = value.translation }
+                    .onEnded { move($0.translation) })
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Sposta locale")
+                .accessibilityHint("Trascina per spostare il locale selezionato.")
+                .accessibilityAction(named: Text("Sposta a sinistra")) { move(CGSize(width: -12, height: 0)) }
+                .accessibilityAction(named: Text("Sposta a destra")) { move(CGSize(width: 12, height: 0)) }
+                .accessibilityAction(named: Text("Sposta in alto")) { move(CGSize(width: 0, height: -12)) }
+                .accessibilityAction(named: Text("Sposta in basso")) { move(CGSize(width: 0, height: 12)) }
+                .position(moveHandle)
+            roomHandle(.rotate)
+                .gesture(DragGesture(minimumDistance: 4, coordinateSpace: .global)
+                    .updating($roomRotation) { value, state, _ in state = angle(value.translation) }
+                    .onEnded { roomRotated?(angle($0.translation)) })
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Ruota locale")
+                .accessibilityHint("Trascina per ruotare il locale selezionato.")
+                .accessibilityAdjustableAction { direction in
+                    switch direction {
+                    case .increment: roomRotated?(.pi / 36)
+                    case .decrement: roomRotated?(-.pi / 36)
+                    @unknown default: break
+                    }
                 }
-            }
-            .position(handle)
+                .position(rotateHandle)
+        }
+    }
+
+    private func roomHandle(_ glyph: SurveyEditGlyph) -> some View {
+        glyph.icon(size: 26)
+            .foregroundStyle(.white)
+            .frame(width: SurveyEditGlyph.touchSize, height: SurveyEditGlyph.touchSize)
+            .background(rekitBlue, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
     }
 
     private func roomToPress(at location: CGPoint, size: CGSize) -> Target? {

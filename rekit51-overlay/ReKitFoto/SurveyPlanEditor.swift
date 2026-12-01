@@ -446,19 +446,25 @@ struct SurveyPlanEditor: View {
                         }.disabled(measure.isEmpty).accessibilityIdentifier("wallOptionsApply")
                         DistoDistanceField(title: "Spostamento perpendicolare (m)", text: $wallOffset,
                                            connection: disto, signed: true)
-                        Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
-                        Button("Rifila o estendi ad angolo") {
+                        Button(action: moveWall) {
+                            wallCommandLabel("Sposta parete con aperture", glyph: .move)
+                        }.disabled(wallOffset.isEmpty)
+                        Button {
                             beginWallDrawing()
                             drawingWall = false
                             joiningWalls = true
                             firstJoinSide = nil
                             directMeasure = false
+                        } label: {
+                            wallCommandLabel("Rifila o estendi ad angolo", glyph: .corner)
                         }
-                        Button("Estendi da uno spigolo") {
+                        Button {
                             beginWallDrawing()
                             extendingWall = true
                             wallExtension = .perpendicular
                             directMeasure = false
+                        } label: {
+                            wallCommandLabel("Estendi da uno spigolo", glyph: .extend)
                         }
                         Button("Elimina parete", role: .destructive) { wallToDelete = selected }
                             .disabled(record.walls.count <= 1)
@@ -509,6 +515,12 @@ struct SurveyPlanEditor: View {
                 }
             }
         }
+    }
+
+    private func wallCommandLabel(_ title: String, glyph: SurveyEditGlyph) -> some View {
+        Label { Text(title) } icon: { glyph.icon() }
+            .frame(maxWidth: .infinity, minHeight: SurveyEditGlyph.touchSize, alignment: .leading)
+            .contentShape(Rectangle())
     }
 
     private var planCanvas: some View {
@@ -1555,17 +1567,23 @@ struct SurveyPlanEditor: View {
 
                 }
             }.padding(.horizontal, 10)
-            Text("Tieni premuto il locale e trascinalo. Usa ↻ per ruotarlo.")
+            Text("Tieni premuto il locale e trascinalo, oppure usa le maniglie Sposta e Ruota.")
                 .font(.footnote).foregroundStyle(.secondary)
         } else {
             Text(roomPolygons.isEmpty ? "Chiudi il contorno per selezionare il locale." : "Tieni premuto dentro un locale e trascinalo.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         if roomAlignment == nil {
-            Button("Allinea locali") { roomAlignment = .source }
-                .buttonStyle(.bordered)
-                .disabled(activeRoom == nil || wallRange(for: adjacentRoom) == nil || drawingWall || joiningWalls)
-                .accessibilityHint("Scegli in pianta una parete per ciascun locale.")
+            Button {
+                roomAlignment = .source
+            } label: {
+                Label { Text("Allinea locali") } icon: { SurveyEditGlyph.align.icon() }
+                    .frame(minHeight: SurveyEditGlyph.touchSize)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.bordered)
+            .disabled(activeRoom == nil || wallRange(for: adjacentRoom) == nil || drawingWall || joiningWalls)
+            .accessibilityHint("Scegli in pianta una parete per ciascun locale.")
         }
     }
 
