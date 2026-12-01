@@ -108,7 +108,6 @@ struct SurveyPlanEditor: View {
 
     private var typed: [SurveyOpening] { record.specifiedOpenings ?? [] }
     private var activeOpening: SurveyOpening? { typed.first { $0.id == activeOpeningID } }
-    private var symbols: [SurveyWall] { typed.compactMap { $0.symbol(in: record.walls) }.flatMap(\.geometry) }
     private var selectedWall: SurveyWall? {
         record.walls.indices.contains(selected) ? record.walls[selected] : nil
     }
@@ -532,13 +531,16 @@ struct SurveyPlanEditor: View {
     }
 
     private var planCanvas: some View {
-        SurveyCanvas(walls: record.walls, openings: record.openings, furniture: visibleObjects,
+        let presentation = record.wallPresentation
+        let symbols = presentation.entries.compactMap { $0.symbol(in: record.walls) }.flatMap(\.geometry)
+        return SurveyCanvas(walls: record.walls, openings: presentation.openings, furniture: visibleObjects,
                      reference: activeWall ?? (inlineMeasure ? selected : nil),
                      openingSymbols: symbols, draggingWalls: activeRoom == nil ? nil : activeRange,
                      onElementDrag: dragElement, dragAllowed: canDrag, targetPicked: pick,
                      prioritize: targetPriority, roomPolygons: roomPolygons,
                      roomLabels: Dictionary(uniqueKeysWithValues: (record.rooms ?? []).enumerated().map { ($0.offset, $0.element.name) }),
-                     selectedRoom: activeRoom, selectedObjects: selectedObjects, wallFaces: record.wallFaces,
+                     selectedRoom: activeRoom, selectedObjects: selectedObjects, wallFaces: presentation.faces,
+                     wallPresentation: presentation,
                      interactiveViewport: true, viewportReset: viewportReset, showDimensions: showDimensions,
                      diagonalLines: showDimensions && showDiagonals ? record.diagonalDimensions : [],
                      selectableOpenings: typed, activeOpening: activeOpening,
@@ -821,13 +823,46 @@ struct SurveyPlanEditor: View {
     }
 
     private func applyWallThickness() {
-        guard let value = number(individualThickness), (0.02...2).contains(value) else {
+        guard record.walls.indices.contains(selected),
+              let value = number(individualThickness), (0.02...2).contains(value) else {
             error = "Inserisci uno spessore tra 0,02 e 2 m."
             return
         }
-        update(clearMerged: false) {
-            if $0.wallThicknesses == nil { $0.wallThicknesses = [:] }
-            $0.wallThicknesses?[selected] = value
+        let presentation = record.wallPresentation
+        let face = presentation.faces[selected]
+        let linked = presentation.shared.compactMap { $0.other(than: selected) }
+        func setDepths(_ plan: inout SurveyRecord) {
+            if plan.wallThicknesses == nil { plan.wallThicknesses = [:] }
+            for index in [selected] + linked { plan.wallThicknesses?[index] = value }
+        }
+        if linked.isEmpty {
+            update(clearMerged: false, setDepths)
+        } else {
+            let rooms = record.rooms ?? []
+            func owner(_ wall: Int) -> Int? {
+                rooms.indices.first { wallRange(for: $0)?.contains(wall) == true }
+            }
+            guard let fixed = owner(selected) else { return }
+            var moving = Set(linked.compactMap(owner))
+            let adjoining = presentation.shared.filter { $0.other(than: selected) == nil }
+            var count = 0
+            while moving.count != count {
+                count = moving.count
+                for link in adjoining {
+                    if let a = owner(link.first), let b = owner(link.second) {
+                        if moving.contains(a) { moving.insert(b) }
+                        if moving.contains(b) { moving.insert(a) }
+                    }
+                }
+            }
+            guard !moving.contains(fixed) else {
+                error = "Questi locali sono collegati anche da un altro muro. Separa prima quel collegamento."
+                return
+            }
+            let difference = value - face.depth
+            if abs(difference) < 0.000001 { directMeasure = false; return }
+            transformRooms(moving.sorted(), angle: 0, from: (0, 0),
+                           to: (face.outward.x * difference, face.outward.z * difference), changes: setDepths)
         }
         directMeasure = false
     }
@@ -1681,7 +1716,7 @@ struct SurveyPlanEditor: View {
                     Picker("Parete di destinazione", selection: $anchor) {
                         ForEach(record.walls.indices, id: \.self) { Text("Parete \($0 + 1)").tag($0) }
                     }
-                    DistoDistanceField(title: "Spessore tra i locali (m)", text: $thickness, connection: disto)
+                    DistoDistanceField(title: "Spessore muro comune (m)", text: $thickness, connection: disto)
                     Button("Unisci alla parete di destinazione", action: joinRooms)
                 }
             }
@@ -1980,31 +2015,54 @@ struct SurveyPlanEditor: View {
 
     private func joinRooms() {
         guard let wall = selectedWall, record.walls.indices.contains(anchor), let rooms = record.rooms, rooms.indices.contains(roomIndex),
-              let spacing = number(thickness), (0...2).contains(spacing) else { error = "Controlla pareti e spessore."; return }
-        let room = rooms[roomIndex], own = room.wallStart..<(room.wallStart + room.wallCount)
+              let spacing = number(thickness), (0.02...2).contains(spacing),
+              let own = activeRange, wall.length >= 0.09, record.walls[anchor].length >= 0.09 else {
+            error = "Scegli le pareti e inserisci uno spessore tra 0,02 e 2 m."; return
+        }
         guard own.contains(selected), !own.contains(anchor),
-              let sourceCenter = room.center(in: record.walls),
-              let targetRoom = rooms.first(where: { ($0.wallStart..<($0.wallStart + $0.wallCount)).contains(anchor) }),
-              let targetCenter = targetRoom.center(in: record.walls) else {
+              rooms.indices.contains(where: { wallRange(for: $0)?.contains(anchor) == true }) else {
             error = "Scegli una parete del locale attivo e una parete di un altro locale."; return
         }
-        let target = record.walls[anchor]
-        let a = atan2(wall.z2 - wall.z1, wall.x2 - wall.x1)
-        let b = atan2(target.z2 - target.z1, target.x2 - target.x1)
-        let origin = ((wall.x1 + wall.x2) / 2, (wall.z1 + wall.z2) / 2)
-        let mid = ((target.x1 + target.x2) / 2, (target.z1 + target.z2) / 2)
-        let nx = -sin(b), nz = cos(b)
-        let outward = (targetCenter.0 - mid.0) * nx + (targetCenter.1 - mid.1) * nz >= 0 ? -1.0 : 1.0
-        let side = (sourceCenter.0 - origin.0) * -sin(a) + (sourceCenter.1 - origin.1) * cos(a)
-        let turn = (side >= 0) == (outward >= 0) ? 0.0 : Double.pi
-        transformRoom(angle: b - a + turn, from: origin, to: (mid.0 + spacing * nx * outward, mid.1 + spacing * nz * outward))
+        func doors(on index: Int) -> [SurveyWall] {
+            typed.filter { $0.wallIndex == index && $0.kind.isDoor }.compactMap { $0.symbol(in: record.walls)?.cut }
+        }
+        let movingDoors = doors(on: selected), fixedDoors = doors(on: anchor)
+        let pair: (SurveyWall, SurveyWall)?
+        if movingDoors.count == 1, fixedDoors.count == 1,
+           let a = movingDoors.first, let b = fixedDoors.first, min(a.length, b.length) >= max(a.length, b.length) * 0.65 {
+            pair = (a, b)
+        } else {
+            pair = nil
+        }
+        let faces = record.wallFaces
+        let join = SurveySharedWall.placement(moving: faces[selected], fixed: faces[anchor], thickness: spacing,
+                                             movingDoor: pair?.0, fixedDoor: pair?.1)
+        transformRooms([roomIndex], angle: join.angle, from: (join.from.x, join.from.z), to: (join.to.x, join.to.z)) {
+            if $0.wallThicknesses == nil { $0.wallThicknesses = [:] }
+            $0.wallThicknesses?[selected] = spacing
+            $0.wallThicknesses?[anchor] = spacing
+        }
     }
 
     private func transformRoom(angle: Double, from: (Double, Double), to: (Double, Double)) {
-        guard let rooms = record.rooms, rooms.indices.contains(roomIndex) else { return }
-        guard let range = activeRange else { return }
-        let room = rooms[roomIndex]
-        let localWalls = Array(record.walls[range])
+        transformRooms([roomIndex], angle: angle, from: from, to: to)
+    }
+
+    private func transformRooms(_ indices: [Int], angle: Double, from: (Double, Double), to: (Double, Double),
+                                changes: (inout SurveyRecord) -> Void = { _ in }) {
+        guard let rooms = record.rooms else { return }
+        let ranges = indices.compactMap { wallRange(for: $0) }
+        guard !indices.isEmpty, indices.count == ranges.count else { return }
+        let indexes = Set(indices)
+        let movingWalls = Set(ranges.flatMap { $0 })
+        let localWalls = ranges.flatMap { record.walls[$0] }
+        let openingRanges = indices.compactMap { index -> Range<Int>? in
+            let room = rooms[index]
+            guard let start = room.openingStart, let count = room.openingCount,
+                  start >= 0, start <= record.openings.count, count >= 0, count <= record.openings.count - start
+            else { return nil }
+            return start..<(start + count)
+        }
         let classifiedCuts = typed.compactMap { entry in
             entry.symbol(in: record.walls).map { (wall: entry.wallIndex, cut: $0.cut) }
         }
@@ -2017,24 +2075,27 @@ struct SurveyPlanEditor: View {
             return .init(x1: a.0, z1: a.1, x2: b.0, z2: b.1)
         }
         update { plan in
-            for index in range { plan.walls[index] = transform(plan.walls[index]) }
-            let exact = room.openingStart.flatMap { start in room.openingCount.map { start..<(start + $0) } }
+            for index in movingWalls { plan.walls[index] = transform(plan.walls[index]) }
             for index in plan.openings.indices {
                 let opening = plan.openings[index]
                 let classified = classifiedCuts.filter { sameCut($0.cut, opening) }
                 let belongs = classified.isEmpty
                     ? localWalls.contains { $0.openingInterval(opening) != nil }
-                    : classified.allSatisfy { range.contains($0.wall) }
-                if exact?.contains(index) ?? belongs { plan.openings[index] = transform(opening) }
+                    : classified.allSatisfy { movingWalls.contains($0.wall) }
+                let move = openingRanges.count == indices.count
+                    ? openingRanges.contains { $0.contains(index) }
+                    : openingRanges.contains { $0.contains(index) } || belongs
+                if move { plan.openings[index] = transform(opening) }
             }
             for index in (plan.meshes ?? []).indices {
-                guard let mesh = plan.meshes?[index], mesh.roomIndex == roomIndex else { continue }
+                guard let mesh = plan.meshes?[index], indexes.contains(mesh.roomIndex) else { continue }
                 plan.meshes?[index] = mesh.transformed(from: (from.0, 0, from.1), to: (to.0, 0, to.1), angle: angle)
             }
-            for index in (plan.furniture ?? []).indices where plan.furniture?[index].roomIndex == roomIndex {
-                let outline = plan.furniture?[index].outline.map(transform) ?? []
-                plan.furniture?[index].outline = outline
+            for index in (plan.furniture ?? []).indices {
+                guard let item = plan.furniture?[index], indexes.contains(item.roomIndex) else { continue }
+                plan.furniture?[index].outline = item.outline.map(transform)
             }
+            changes(&plan)
         }
     }
 }

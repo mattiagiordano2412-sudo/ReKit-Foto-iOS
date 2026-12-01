@@ -494,7 +494,7 @@ struct SurveyDetail: View {
                 }
                 SurveyCanvas(walls: drawing.geometry.walls, openings: drawing.geometry.openings,
                              furniture: drawing.furniture, openingSymbols: drawing.symbols.flatMap(\.geometry),
-                             wallFaces: drawing.wallFaces,
+                             wallFaces: drawing.wallFaces, wallPresentation: drawing.presentation,
                              interactiveViewport: true, singleFingerViewportPan: false,
                              showDimensions: showPlanDimensions,
                              wallDepths: drawWallDepths(drawing),
@@ -2586,8 +2586,9 @@ private struct SurveyModelView: UIViewRepresentable {
         let rooms = record.rooms ?? []
         let selected = rooms.indices.filter { room == nil || room == $0 }
         var walls: [SurveyWall] = []
-        let openings = record.specifiedOpenings ?? []
-        let faces = record.wallFaces
+        let presentation = room == nil ? record.wallPresentation : nil
+        let openings = presentation?.entries ?? record.specifiedOpenings ?? []
+        let faces = presentation?.faces ?? record.wallFaces
         func addWall(_ edge: SurveyWall, bottom: Double, top: Double, face: SurveyWallFace, label: String = "Parete") {
             guard edge.length > 0.001, top - bottom > 0.001 else { return }
             let center = face.center(of: edge)
@@ -2605,7 +2606,7 @@ private struct SurveyModelView: UIViewRepresentable {
                 let height = record.wallHeight(index) ?? 2.7
                 walls.append(wall)
                 let typed = openings.filter { $0.wallIndex == index }
-                for segment in wall.cut(at: record.openings) {
+                for segment in presentation?.pieces(for: index) ?? wall.cut(at: record.openings) {
                     addWall(segment, bottom: 0, top: height, face: face)
                 }
                 for item in typed {
@@ -2668,15 +2669,16 @@ private struct SurveyModelView: UIViewRepresentable {
             }
         }
         let plaster = SurveyMaterials.surface(UIColor(red: 0.88, green: 0.85, blue: 0.80, alpha: 1), roughness: 0.88)
-        let faces = record.wallFaces
-        let openings = record.specifiedOpenings ?? []
+        let presentation = room == nil ? record.wallPresentation : nil
+        let faces = presentation?.faces ?? record.wallFaces
+        let openings = presentation?.entries ?? record.specifiedOpenings ?? []
         for index in displayedIndices {
             let face = faces[index], wall = face.interior
             let height = record.wallHeight(index) ?? 2.7
             let top = min(height, coloredPlan ? sectionHeight ?? height : height)
             let entries = openings.filter { $0.wallIndex == index }
-            let cuts = record.openings + entries.compactMap { $0.symbol(in: record.walls)?.cut }
-            for piece in wall.cut(at: cuts) {
+            let cuts = (presentation?.openings ?? record.openings) + entries.compactMap { $0.symbol(in: record.walls)?.cut }
+            for piece in presentation?.pieces(for: index, cuts: cuts) ?? wall.cut(at: cuts) {
                 let body = SurveyMaterials.slab(face.corners(of: piece), bottom: 0, top: top, material: plaster)
                 body.categoryBitMask = 1 | SurveyMaterials.pickable
                 content.addChildNode(body)

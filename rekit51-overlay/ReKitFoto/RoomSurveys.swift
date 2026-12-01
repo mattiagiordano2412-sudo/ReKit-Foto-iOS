@@ -684,6 +684,7 @@ struct SurveyCanvas: View {
     var selectedRoom: Int?
     var selectedObjects: Set<UUID> = []
     var wallFaces: [SurveyWallFace] = []
+    var wallPresentation: SurveyWallPresentation? = nil
 
     enum Target {
         enum Kind { case dimension, wall, opening, furniture, room }
@@ -821,14 +822,14 @@ struct SurveyCanvas: View {
                 }
                 var wallOutline = Path()
                 for (index, edge) in walls.enumerated() {
-                    for wall in edge.cut(at: openings) {
+                    for wall in wallPresentation?.pieces(for: index) ?? edge.cut(at: openings) {
                         var path = Path()
                         let corners = wallFaces[index].corners(of: wall)
                         path.move(to: point(corners[0].x, corners[0].z))
                         for corner in corners.dropFirst() { path.addLine(to: point(corner.x, corner.z)) }
                         path.closeSubpath()
                         context.fill(path, with: .color(Color(white: 0.81)))
-                        for border in wallFaces[index].outline(of: wall) {
+                        for border in wallPresentation?.outline(of: wall, on: index) ?? wallFaces[index].outline(of: wall) {
                             wallOutline.move(to: point(border.x1, border.z1))
                             wallOutline.addLine(to: point(border.x2, border.z2))
                         }
@@ -871,6 +872,7 @@ struct SurveyCanvas: View {
                     if let entry = activeOpening { drawOpeningDimensions(entry, context, projection: projection) }
                 }
                 for (index, wall) in walls.enumerated() where showDimensions {
+                    if index != reference && wallPresentation?.hasVisibleSpan(index) == false { continue }
                     if index != reference && walls.count > 12 && wall.length * projection.scale < 54 { continue }
                     let a = point(wall.x1, wall.z1), b = point(wall.x2, wall.z2)
                     guard let line = wallDimension(index, projection: projection) else { continue }
@@ -1182,7 +1184,8 @@ struct SurveyCanvas: View {
             if wallGap < 13 || face.map({ SurveyOutline.contains(world, in: $0.corners(of: edge)) }) == true {
                 candidates.append((.wall(index), wallGap))
             }
-            if showDimensions, index == reference || walls.count <= 12 || edge.length * projection.scale >= 54,
+            if showDimensions, index == reference || wallPresentation?.hasVisibleSpan(index) != false,
+               index == reference || walls.count <= 12 || edge.length * projection.scale >= 54,
                let label = wallDimension(index, projection: projection)?.label {
                 let distance = hypot(label.x - location.x, label.y - location.y)
                 if distance < 19 { candidates.append((.dimension(index), distance)) }
@@ -1194,8 +1197,9 @@ struct SurveyCanvas: View {
                 if distance < 15 { candidates.append((.diagonal(line), distance)) }
             }
         }
-        for entry in selectableOpenings {
-            guard let cut = entry.symbol(in: walls)?.cut, gap(cut) < 15 else { continue }
+        for displayed in wallPresentation?.entries ?? selectableOpenings {
+            guard let entry = selectableOpenings.first(where: { $0.id == displayed.id }),
+                  let cut = displayed.symbol(in: walls)?.cut, gap(cut) < 15 else { continue }
             candidates.append((.opening(entry), gap(cut)))
         }
         for item in furniture {

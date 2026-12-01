@@ -13,6 +13,16 @@ struct SurveyWall: Codable {
                    x2: (x2 - originX) * scale, z2: (z2 - originZ) * scale)
     }
 
+    func portion(_ start: Double, _ end: Double) -> SurveyWall {
+        let length = max(0.000001, self.length)
+        let ux = (x2 - x1) / length, uz = (z2 - z1) / length
+        return .init(x1: x1 + ux * start, z1: z1 + uz * start, x2: x1 + ux * end, z2: z1 + uz * end)
+    }
+
+    func projection(of point: SurveyPoint) -> Double {
+        ((point.x - x1) * (x2 - x1) + (point.z - z1) * (z2 - z1)) / max(0.000001, length)
+    }
+
     func openingInterval(_ opening: SurveyWall) -> (start: Double, end: Double)? {
         let size = length
         guard size > 0.001 else { return nil }
@@ -30,17 +40,13 @@ struct SurveyWall: Codable {
         let intervals = openings.compactMap(openingInterval).sorted { $0.start < $1.start }
         guard !intervals.isEmpty else { return [self] }
         let size = length
-        func segment(_ a: Double, _ b: Double) -> SurveyWall {
-            SurveyWall(x1: x1 + (x2 - x1) * (a / size), z1: z1 + (z2 - z1) * (a / size),
-                       x2: x1 + (x2 - x1) * (b / size), z2: z1 + (z2 - z1) * (b / size))
-        }
         var pieces: [SurveyWall] = []
         var position = 0.0
         for interval in intervals {
-            if interval.start - position > 0.001 { pieces.append(segment(position, interval.start)) }
+            if interval.start - position > 0.001 { pieces.append(portion(position, interval.start)) }
             position = max(position, interval.end)
         }
-        if size - position > 0.001 { pieces.append(segment(position, size)) }
+        if size - position > 0.001 { pieces.append(portion(position, size)) }
         return pieces
     }
 }
@@ -123,16 +129,16 @@ struct SurveyWallFace {
         return [a, b, last ?? outer(b), first ?? outer(a)]
     }
 
-    func outline(of piece: SurveyWall) -> [SurveyWall] {
+    func outline(of piece: SurveyWall, hideStart: Bool = false, hideEnd: Bool = false) -> [SurveyWall] {
         let c = corners(of: piece)
         func edge(_ a: Int, _ b: Int) -> SurveyWall {
             .init(x1: c[a].x, z1: c[a].z, x2: c[b].x, z2: c[b].z)
         }
         var result = [edge(0, 1), edge(2, 3)]
-        if !closesEnd || c[1].distance(to: .init(x: interior.x2, z: interior.z2)) >= 0.001 {
+        if !hideEnd && (!closesEnd || c[1].distance(to: .init(x: interior.x2, z: interior.z2)) >= 0.001) {
             result.append(edge(1, 2))
         }
-        if !closesStart || c[0].distance(to: .init(x: interior.x1, z: interior.z1)) >= 0.001 {
+        if !hideStart && (!closesStart || c[0].distance(to: .init(x: interior.x1, z: interior.z1)) >= 0.001) {
             result.append(edge(3, 0))
         }
         return result
@@ -205,6 +211,193 @@ struct SurveyWallFace {
             faces[index].closesEnd = end?.closed == true
         }
         return faces
+    }
+}
+
+struct SurveySharedWall {
+    let first: Int
+    let second: Int
+    let firstSpan: ClosedRange<Double>
+    let secondSpan: ClosedRange<Double>
+
+    func other(than index: Int) -> Int? {
+        if index == first { return second }
+        return index == second ? first : nil
+    }
+
+    static func placement(moving: SurveyWallFace, fixed: SurveyWallFace, thickness: Double,
+                          movingDoor: SurveyWall?, fixedDoor: SurveyWall?) -> (angle: Double, from: SurveyPoint, to: SurveyPoint) {
+        let a = moving.outward, b = fixed.outward
+        let angle = atan2(a.z * b.x - a.x * b.z, -a.x * b.x - a.z * b.z)
+        func midpoint(_ wall: SurveyWall) -> SurveyPoint {
+            .init(x: (wall.x1 + wall.x2) / 2, z: (wall.z1 + wall.z2) / 2)
+        }
+        let from = midpoint(movingDoor ?? moving.interior)
+        let target = midpoint(fixedDoor ?? fixed.interior)
+        return (angle, from, .init(x: target.x + b.x * thickness, z: target.z + b.z * thickness))
+    }
+
+    static func find(in faces: [SurveyWallFace], sections: [Range<Int>], heights: [Double] = []) -> [Self] {
+        guard sections.count > 1 else { return [] }
+        let owners = Dictionary(sections.enumerated().flatMap { owner, range in range.map { ($0, owner) } },
+                                uniquingKeysWith: { first, _ in first })
+        var result: [Self] = []
+        for i in faces.indices {
+            guard let owner = owners[i] else { continue }
+            let a = faces[i], wall = a.interior
+            for j in faces.indices.dropFirst(i + 1) {
+                guard let other = owners[j], owner != other else { continue }
+                let b = faces[j], peer = b.interior
+                let opposed = a.outward.x * b.outward.x + a.outward.z * b.outward.z
+                guard opposed < -0.999, abs(a.depth - b.depth) <= 0.008 else { continue }
+                let distance = (peer.x1 - wall.x1) * a.outward.x + (peer.z1 - wall.z1) * a.outward.z
+                let farDistance = (peer.x2 - wall.x1) * a.outward.x + (peer.z2 - wall.z1) * a.outward.z
+                guard distance > 0.005, abs(distance - a.depth) <= 0.008,
+                      abs(farDistance - a.depth) <= 0.008,
+                      let span = overlap(of: peer, on: wall), let peerSpan = overlap(of: wall, on: peer) else { continue }
+                if heights.indices.contains(j), heights.indices.contains(i), heights[j] > heights[i] + 0.001 {
+                    result.append(.init(first: j, second: i, firstSpan: peerSpan, secondSpan: span))
+                } else {
+                    result.append(.init(first: i, second: j, firstSpan: span, secondSpan: peerSpan))
+                }
+            }
+        }
+        return result
+    }
+
+    private static func overlap(of edge: SurveyWall, on axis: SurveyWall) -> ClosedRange<Double>? {
+        let a = axis.projection(of: .init(x: edge.x1, z: edge.z1))
+        let b = axis.projection(of: .init(x: edge.x2, z: edge.z2))
+        let start = max(0, min(a, b)), end = min(axis.length, max(a, b))
+        return end - start >= 0.05 ? start...end : nil
+    }
+}
+
+struct SurveyWallPresentation {
+    let faces: [SurveyWallFace]
+    let shared: [SurveySharedWall]
+    let openings: [SurveyWall]
+    let entries: [SurveyOpening]
+
+    init(faces: [SurveyWallFace], shared: [SurveySharedWall], openings: [SurveyWall], entries: [SurveyOpening]) {
+        self.faces = faces
+        self.shared = shared
+        guard !shared.isEmpty else {
+            self.openings = openings
+            self.entries = entries
+            return
+        }
+        let walls = faces.map(\.interior)
+        func primary(for cut: SurveyWall, on index: Int) -> Int {
+            for link in shared where link.second == index {
+                let wall = walls[index]
+                let a = wall.projection(of: .init(x: cut.x1, z: cut.z1))
+                let b = wall.projection(of: .init(x: cut.x2, z: cut.z2))
+                if min(a, b) >= link.secondSpan.lowerBound - 0.002,
+                   max(a, b) <= link.secondSpan.upperBound + 0.002 { return link.first }
+            }
+            return index
+        }
+        func midpointError(_ cut: SurveyWall, wall: SurveyWall) -> Double {
+            let length = wall.length
+            return abs(((cut.x1 + cut.x2) / 2 - wall.x1) * (wall.z2 - wall.z1)
+                    - ((cut.z1 + cut.z2) / 2 - wall.z1) * (wall.x2 - wall.x1)) / max(0.000001, length)
+        }
+        func sameDoor(_ a: SurveyOpening, _ b: SurveyOpening) -> Bool {
+            guard a.wallIndex == b.wallIndex, a.kind.isDoor, b.kind.isDoor else { return false }
+            let shorter = min(a.width, b.width)
+            return shorter >= 0.65 * max(a.width, b.width)
+                && abs(a.offset + a.width / 2 - b.offset - b.width / 2) <= min(0.30, shorter * 0.34)
+        }
+        let symbols = entries.compactMap { entry in entry.symbol(in: walls).map { (entry, $0.cut) } }
+        var rendered: [(entry: SurveyOpening, original: Int)] = []
+        // Keep the host-side door when both scans created a door at the same passage.
+        let placed = symbols.map { entry, cut in (entry, cut, primary(for: cut, on: entry.wallIndex)) }
+        for (entry, cut, target) in placed.sorted(by: {
+            let a = $0.0.wallIndex, b = $1.0.wallIndex
+            let keepsA = a == $0.2, keepsB = b == $1.2
+            if keepsA != keepsB { return keepsA }
+            return a == b ? $0.0.offset < $1.0.offset : a < b
+        }) {
+            var displayed = entry
+            if target != entry.wallIndex {
+                let wall = walls[target]
+                let a = wall.projection(of: .init(x: cut.x1, z: cut.z1))
+                let b = wall.projection(of: .init(x: cut.x2, z: cut.z2))
+                displayed.wallIndex = target
+                displayed.offset = max(0, min(a, b))
+                displayed.width = min(wall.length, max(a, b)) - displayed.offset
+                if a > b {
+                    displayed.reverseHinge.toggle()
+                    displayed.reverseSwing.toggle()
+                }
+            }
+            if !rendered.contains(where: { $0.original != entry.wallIndex && sameDoor($0.entry, displayed) }) {
+                rendered.append((displayed, entry.wallIndex))
+            }
+        }
+        let displayedEntries = rendered.map(\.entry)
+        self.entries = displayedEntries
+        let typedCuts = displayedEntries.compactMap { $0.symbol(in: walls)?.cut }
+        let generic = openings.filter { cut in
+            !symbols.contains { _, typed in
+                midpointError(cut, wall: typed) < 0.005 && SurveyOpeningDetection.sameAperture(typed, cut)
+            }
+        }
+        var projected: [SurveyWall] = []
+        for cut in generic {
+            let host = walls.indices.filter { walls[$0].openingInterval(cut) != nil }
+                .min { midpointError(cut, wall: walls[$0]) < midpointError(cut, wall: walls[$1]) }
+            var display = cut
+            if let host {
+                let target = primary(for: cut, on: host)
+                if target != host {
+                    let wall = walls[target]
+                    let a = wall.projection(of: .init(x: cut.x1, z: cut.z1))
+                    let b = wall.projection(of: .init(x: cut.x2, z: cut.z2))
+                    display = wall.portion(max(0, min(a, b)), min(wall.length, max(a, b)))
+                }
+            }
+            if !typedCuts.contains(where: { SurveyOpeningDetection.sameAperture($0, display) }),
+               !projected.contains(where: { SurveyOpeningDetection.sameAperture($0, display) }) {
+                projected.append(display)
+            }
+        }
+        self.openings = projected + typedCuts
+    }
+
+    func pieces(for index: Int, cuts: [SurveyWall]? = nil) -> [SurveyWall] {
+        let wall = faces[index].interior
+        return wall.cut(at: (cuts ?? openings) + hiddenSpans(on: index))
+    }
+
+    func hasVisibleSpan(_ index: Int) -> Bool {
+        !pieces(for: index, cuts: []).isEmpty
+    }
+
+    private func hiddenSpans(on index: Int) -> [SurveyWall] {
+        let wall = faces[index].interior
+        return shared.filter { $0.second == index }.map { wall.portion($0.secondSpan.lowerBound, $0.secondSpan.upperBound) }
+    }
+
+    func outline(of piece: SurveyWall, on index: Int) -> [SurveyWall] {
+        let face = faces[index]
+        func continues(at point: SurveyPoint, sign: Double) -> Bool {
+            let a = face.interior
+            let position = a.projection(of: point)
+            for link in shared {
+                guard let other = link.other(than: index) else { continue }
+                let span = index == link.first ? link.firstSpan : link.secondSpan
+                guard abs(position - span.lowerBound) <= 0.002 || abs(position - span.upperBound) <= 0.002 else { continue }
+                let test = a.portion(position + sign * 0.003, position + sign * 0.003)
+                let b = faces[other].interior
+                let projected = b.projection(of: .init(x: test.x1, z: test.z1))
+                if projected > 0, projected < b.length { return true }
+            }
+            return false
+        }
+        return face.outline(of: piece, hideStart: continues(at: .init(x: piece.x1, z: piece.z1), sign: -1),
+                            hideEnd: continues(at: .init(x: piece.x2, z: piece.z2), sign: 1))
     }
 }
 
@@ -1608,6 +1801,13 @@ struct SurveyRecord: Codable, Identifiable {
         SurveyWallFace.build(walls: walls, depths: walls.indices.map(wallDepth), sections: wallSections)
     }
 
+    var wallPresentation: SurveyWallPresentation {
+        let faces = wallFaces
+        let heights = walls.indices.map { wallHeight($0) ?? 2.7 }
+        return SurveyWallPresentation(faces: faces, shared: SurveySharedWall.find(in: faces, sections: wallSections, heights: heights),
+                                      openings: openings, entries: specifiedOpenings ?? [])
+    }
+
     var diagonalDimensions: [SurveyWall] {
         let rooms = self.rooms ?? []
         if rooms.isEmpty { return SurveyOutline.diagonals(walls) }
@@ -1645,9 +1845,11 @@ struct SurveyRecord: Codable, Identifiable {
                         ? SurveyOpening.symbols(symbols, in: walls, projectedOn: merged.walls) : [],
                     wallFaces: SurveyWallFace.build(walls: merged.walls, depths: depths))
             }
-            return SurveyDrawing(name: name, geometry: SurveyGeometry(walls: walls, openings: openings),
+            let presentation = wallPresentation
+            return SurveyDrawing(name: name, geometry: SurveyGeometry(walls: walls, openings: presentation.openings),
                                  labels: (rooms ?? []).compactMap(label), furniture: visible,
-                                 symbols: symbols.compactMap { $0.symbol(in: walls) }, wallFaces: wallFaces)
+                                 symbols: presentation.entries.compactMap { $0.symbol(in: walls) },
+                                 wallFaces: presentation.faces, presentation: presentation)
         }
         guard let rooms, rooms.indices.contains(index) else { throw SurveyError(message: "Locale non disponibile.") }
         let room = rooms[index]
@@ -1848,11 +2050,17 @@ struct SurveyDrawing {
     let furniture: [SurveyFurniture]
     var symbols: [SurveyOpeningSymbol] = []
     var wallFaces: [SurveyWallFace] = []
+    var presentation: SurveyWallPresentation? = nil
 
     func wallSegments(cuts: [SurveyWall]) -> [SurveyWall] {
+        if let presentation {
+            return presentation.faces.indices.flatMap { index in
+                presentation.pieces(for: index, cuts: cuts).flatMap { presentation.outline(of: $0, on: index) }
+            }
+        }
         if wallFaces.count == geometry.walls.count {
             return wallFaces.flatMap { face in
-                face.interior.cut(at: cuts).flatMap(face.outline)
+                face.interior.cut(at: cuts).flatMap { face.outline(of: $0) }
             }
         }
         return geometry.walls.flatMap { $0.cut(at: cuts) }
@@ -2022,6 +2230,7 @@ enum SurveyOpeningKind: String, Codable, CaseIterable, Identifiable {
     case fixed = "Vetrata fissa", void = "Vano libero"
     var id: Self { self }
     var glazed: Bool { self == .window || self == .french || self == .fixed }
+    var isDoor: Bool { self == .door || self == .sliding || self == .french }
     var hasSill: Bool { self == .window || self == .fixed || self == .void }
     var layer: String {
         switch self {

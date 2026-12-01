@@ -150,6 +150,44 @@ import Foundation
              .init(x1: x + width, z1: z + depth, x2: x, z2: z + depth),
              .init(x1: x, z1: z + depth, x2: x, z2: z)]
         }
+        let fixedRoom = footprint(x: 0, z: 0, width: 4, depth: 3)
+        let movingRoom = footprint(x: 8, z: 0.6, width: 2.2, depth: 2.6)
+        let twoRooms = fixedRoom + movingRoom
+        let partitions = [0..<4, 4..<8]
+        let fixedDoor = SurveyOpening(wallIndex: 1, kind: .door, offset: 0.9, width: 0.8)
+        let movingDoor = SurveyOpening(wallIndex: 7, kind: .door, offset: 0.6, width: 0.85)
+        let sourceFaces = SurveyWallFace.build(walls: twoRooms, depths: [], sections: partitions)
+        let join = SurveySharedWall.placement(moving: sourceFaces[7], fixed: sourceFaces[1], thickness: 0.18,
+            movingDoor: movingDoor.symbol(in: twoRooms)?.cut, fixedDoor: fixedDoor.symbol(in: twoRooms)?.cut)
+        let rotatedOrigin = SurveyRoomPlacement.Pose(angle: join.angle, x: 0, z: 0).point(join.from)
+        let transform = SurveyRoomPlacement.Pose(angle: join.angle, x: join.to.x - rotatedOrigin.x, z: join.to.z - rotatedOrigin.z)
+        let joinedRooms = fixedRoom + movingRoom.map(transform.wall)
+        precondition(zip(movingRoom, joinedRooms.suffix(4)).allSatisfy { before, after in
+            abs(before.length - after.length) < 0.001
+        })
+        let depths = Array(repeating: 0.18, count: joinedRooms.count)
+        let jointFaces = SurveyWallFace.build(walls: joinedRooms, depths: depths, sections: partitions)
+        let shared = SurveySharedWall.find(in: jointFaces, sections: partitions)
+        precondition(shared.count == 1 && shared[0].first == 1 && shared[0].second == 7)
+        let realCuts = [fixedDoor, movingDoor].compactMap { $0.symbol(in: joinedRooms)?.cut }
+        precondition(abs((realCuts[0].z1 + realCuts[0].z2) - (realCuts[1].z1 + realCuts[1].z2)) < 0.001)
+        let presentation = SurveyWallPresentation(faces: jointFaces, shared: shared, openings: realCuts,
+                                                  entries: [fixedDoor, movingDoor])
+        precondition(presentation.entries.count == 1 && presentation.openings.count == 1)
+        let oppositeOnly = SurveyWallPresentation(faces: jointFaces, shared: shared, openings: [realCuts[1]], entries: [movingDoor])
+        precondition(oppositeOnly.entries.first?.wallIndex == 1)
+        precondition((oppositeOnly.openings.first).map { abs($0.x1 - 4.0) < 0.001 } == true)
+        let partial = presentation.pieces(for: 7, cuts: [])
+        precondition(partial.count == 1 && partial[0].length > 0.05 && partial[0].length < 0.40)
+        precondition(presentation.outline(of: partial[0], on: 7).count == 2)
+
+        let full = fixedRoom + footprint(x: 4.25, z: 0, width: 2, depth: 3)
+        let thickerFaces = SurveyWallFace.build(walls: full, depths: Array(repeating: 0.25, count: 8), sections: partitions)
+        let thicker = SurveySharedWall.find(in: thickerFaces, sections: partitions)
+        let thickPresentation = SurveyWallPresentation(faces: thickerFaces, shared: thicker, openings: [], entries: [])
+        precondition(thicker.count == 1 && thickPresentation.hasVisibleSpan(1) && !thickPresentation.hasVisibleSpan(7))
+        precondition(SurveySharedWall.find(in: sourceFaces, sections: partitions).isEmpty)
+
         let firstRoom = footprint(x: 0, z: 0, width: 4, depth: 3)
         let shortRoom = footprint(x: 4, z: 0.4, width: 2.2, depth: 2.6)
         let doorway = SurveyWall(x1: 4, z1: 1.15, x2: 4, z2: 2)
