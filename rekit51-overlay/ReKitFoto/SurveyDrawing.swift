@@ -308,17 +308,14 @@ struct SurveySharedWall {
                 let exact = physicalJoin && opposed < -0.999 && abs(a.depth - b.depth) <= 0.008 && distance > 0.005
                     && abs(distance - a.depth) <= 0.008 && abs(farDistance - a.depth) <= 0.008
                 let onSameLine = opposed < -0.99999 && max(abs(distance), abs(farDistance)) <= 0.002
-                if !exact {
-                    guard scannedPair else { continue }
-                    if !onSameLine {
-                        guard forRegistration else { continue }
-                        let length = min(wall.length, peer.length)
-                        let coverage = min(span.upperBound - span.lowerBound, peerSpan.upperBound - peerSpan.lowerBound)
-                        let near = distance + (farDistance - distance) * peerSpan.lowerBound / peer.length
-                        let far = distance + (farDistance - distance) * peerSpan.upperBound / peer.length
-                        guard coverage >= max(0.18, length * 0.5), abs(far - near) <= 0.10,
-                              (-0.20...0.22).contains(near), (-0.20...0.22).contains(far) else { continue }
-                    }
+                if !exact && !onSameLine {
+                    guard scannedPair && forRegistration else { continue }
+                    let length = min(wall.length, peer.length)
+                    let coverage = min(span.upperBound - span.lowerBound, peerSpan.upperBound - peerSpan.lowerBound)
+                    let near = distance + (farDistance - distance) * peerSpan.lowerBound / peer.length
+                    let far = distance + (farDistance - distance) * peerSpan.upperBound / peer.length
+                    guard coverage >= max(0.18, length * 0.5), abs(far - near) <= 0.10,
+                          (-0.20...0.22).contains(near), (-0.20...0.22).contains(far) else { continue }
                 }
                 let heightA = heights.indices.contains(i) ? heights[i] : 0
                 let heightB = heights.indices.contains(j) ? heights[j] : 0
