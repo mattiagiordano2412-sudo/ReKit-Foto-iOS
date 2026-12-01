@@ -220,6 +220,13 @@ import Foundation
         precondition(recoveredPresentation.hasVisibleSpan(1) && !recoveredPresentation.hasVisibleSpan(7))
         precondition(recoveredPresentation.entries.filter { $0.kind.isDoor }.map(\.id) == [legacyDoors[0].id])
         precondition(recoveredPresentation.openings.count == 2 && reread.walls[7].x1 == 3.846)
+        precondition(recoveredPresentation.openingIDs(includingCopiesOf: [legacyDoors[0].id])
+            == Set(legacyDoors.prefix(2).map(\.id)))
+        var movedDoor = legacyDoors[0]
+        movedDoor.offset = 0.02
+        let editedLegacy = try reread.replacingOpening(movedDoor)
+        precondition(editedLegacy.openings.count == 2 && editedLegacy.specifiedOpenings?.count == 2)
+        precondition(editedLegacy.wallPresentation.entries.filter { $0.kind.isDoor }.first?.offset == 0.02)
         legacy.wallThicknesses = [1: 0.28, 7: 0.28]
         precondition(legacy.wallPresentation.faces[1].depth == 0.28 && !legacy.wallPresentation.hasVisibleSpan(7))
         for index in 4..<8 { legacy.walls[index] = legacy.walls[index].transformed(originX: -0.60) }

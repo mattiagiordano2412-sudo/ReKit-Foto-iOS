@@ -347,9 +347,7 @@ struct SurveyPlanEditor: View {
                 get: { openingToDelete != nil }, set: { if !$0 { openingToDelete = nil } }),
                 titleVisibility: .visible, presenting: openingToDelete) { entry in
                     Button("Elimina " + entry.kind.rawValue.lowercased(), role: .destructive) {
-                        if let index = typed.firstIndex(where: { $0.id == entry.id }) {
-                            deleteOpenings(IndexSet(integer: index))
-                        }
+                        deleteOpenings([entry.id])
                         openingToDelete = nil
                     }
             }
@@ -997,15 +995,19 @@ struct SurveyPlanEditor: View {
                     Button("Sposta spigolo", action: moveCorner).disabled(cornerX.isEmpty && cornerZ.isEmpty)
                 }
                 toolSection("Porte e finestre") {
+                    let hiddenIDs = Set(record.wallPresentation.doorCopies.values.flatMap { $0 })
+                    let visibleOpenings = typed.filter { !hiddenIDs.contains($0.id) }
                     Button("Aggiungi apertura sulla parete \(selected + 1)") {
                         pendingOpening = newOpening
                         showTools = false
                     }
-                    ForEach(typed) { item in
+                    ForEach(visibleOpenings) { item in
                         Button { pendingOpening = item; showTools = false } label: {
                             LabeledContent("Sposta o modifica " + item.kind.rawValue.lowercased(), value: "Parete \(item.wallIndex + 1) · \(item.width.formatted(.number.precision(.fractionLength(2)))) m")
                         }
-                    }.onDelete(perform: deleteOpenings)
+                    }.onDelete { offsets in
+                        deleteOpenings(Set(offsets.map { visibleOpenings[$0].id }))
+                    }
                 }
                 toolSection("Arredi, sanitari ed elettrodomestici") {
                     Button("Aggiungi oggetto") { pendingObject = newObject(nil); showTools = false }
@@ -1978,8 +1980,9 @@ struct SurveyPlanEditor: View {
         opening = nil
     }
 
-    private func deleteOpenings(_ offsets: IndexSet) {
-        let removed = offsets.map { typed[$0] }
+    private func deleteOpenings(_ ids: Set<UUID>) {
+        let allIDs = record.wallPresentation.openingIDs(includingCopiesOf: ids)
+        let removed = typed.filter { allIDs.contains($0.id) }
         if removed.contains(where: { $0.id == activeOpeningID }) {
             activeOpeningID = nil
             offsetFocus = nil

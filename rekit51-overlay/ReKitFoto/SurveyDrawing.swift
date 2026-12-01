@@ -342,6 +342,7 @@ struct SurveyWallPresentation {
     let shared: [SurveySharedWall]
     let openings: [SurveyWall]
     let entries: [SurveyOpening]
+    let doorCopies: [UUID: Set<UUID>]
 
     init(faces: [SurveyWallFace], shared: [SurveySharedWall], openings: [SurveyWall], entries: [SurveyOpening]) {
         self.faces = faces
@@ -349,6 +350,7 @@ struct SurveyWallPresentation {
         guard !shared.isEmpty else {
             self.openings = openings
             self.entries = entries
+            self.doorCopies = [:]
             return
         }
         let walls = faces.map(\.interior)
@@ -383,6 +385,7 @@ struct SurveyWallPresentation {
         }
         let symbols = entries.compactMap { entry in entry.symbol(in: walls).map { (entry, $0.cut) } }
         var rendered: [(entry: SurveyOpening, original: Int)] = []
+        var copies: [UUID: Set<UUID>] = [:]
         // Keep the host-side door when both scans created a door at the same passage.
         let placed = symbols.map { entry, cut in (entry, cut, primary(for: cut, on: entry.wallIndex)) }
         for (entry, cut, target) in placed.sorted(by: {
@@ -404,12 +407,15 @@ struct SurveyWallPresentation {
                     displayed.reverseSwing.toggle()
                 }
             }
-            if !rendered.contains(where: { $0.original != entry.wallIndex && sameDoor($0.entry, displayed) }) {
+            if let original = rendered.first(where: { $0.original != entry.wallIndex && sameDoor($0.entry, displayed) }) {
+                copies[original.entry.id, default: []].insert(entry.id)
+            } else {
                 rendered.append((displayed, entry.wallIndex))
             }
         }
         let displayedEntries = rendered.map(\.entry)
         self.entries = displayedEntries
+        self.doorCopies = copies
         let typedCuts = displayedEntries.compactMap { $0.symbol(in: walls)?.cut }
         let generic = openings.filter { cut in
             !symbols.contains { _, typed in
@@ -436,6 +442,15 @@ struct SurveyWallPresentation {
             }
         }
         self.openings = projected + typedCuts
+    }
+
+    func openingIDs(includingCopiesOf ids: Set<UUID>) -> Set<UUID> {
+        var result = ids
+        for (primary, copies) in doorCopies where ids.contains(primary) || !ids.isDisjoint(with: copies) {
+            result.insert(primary)
+            result.formUnion(copies)
+        }
+        return result
     }
 
     func pieces(for index: Int, cuts: [SurveyWall]? = nil) -> [SurveyWall] {
@@ -2468,14 +2483,19 @@ extension SurveyRecord {
                 throw SurveyError(message: "Il profilo supera l'altezza del prospetto.")
             }
         }
-        let typed = specifiedOpenings ?? []
+        let allEntries = specifiedOpenings ?? []
+        let aliases = allEntries.contains(where: { $0.id == item.id })
+            ? wallPresentation.openingIDs(includingCopiesOf: [item.id]).subtracting([item.id]) : []
+        let typed = allEntries.filter { !aliases.contains($0.id) }
         let previous = typed.first(where: { $0.id == item.id }).flatMap { $0.symbol(in: walls)?.cut }
         let wall = walls[item.wallIndex]
         func same(_ a: SurveyWall, _ b: SurveyWall) -> Bool {
             abs(a.length - b.length) < 0.002 && hypot(a.x1 + a.x2 - b.x1 - b.x2, a.z1 + a.z2 - b.z1 - b.z2) < 0.004
         }
+        let duplicateCuts = allEntries.filter { aliases.contains($0.id) }.compactMap { $0.symbol(in: walls)?.cut }
+        let originalCuts = openings.filter { opening in !duplicateCuts.contains { same(opening, $0) } }
         let candidate = wall.openingInterval(cut)
-        let replaced = openings.firstIndex { existing in
+        let replaced = originalCuts.firstIndex { existing in
             if let previous { return same(existing, previous) }
             guard let a = candidate, let b = wall.openingInterval(existing) else { return false }
             return min(a.end, b.end) - max(a.start, b.start) > 0.8 * min(a.end - a.start, b.end - b.start)
@@ -2484,8 +2504,8 @@ extension SurveyRecord {
         let existingOnWall = typed.first { $0.id == item.id && $0.wallIndex == item.wallIndex }
         let previousInterval = previous.flatMap { wall.openingInterval($0) }
         if let a = candidate {
-            for index in openings.indices where index != replaced {
-                guard let b = wall.openingInterval(openings[index]) else { continue }
+            for index in originalCuts.indices where index != replaced {
+                guard let b = wall.openingInterval(originalCuts[index]) else { continue }
                 let overlap = min(a.end, b.end) - max(a.start, b.start)
                 let priorOverlap = existingOnWall == nil ? 0 : previousInterval.map {
                     max(0, min($0.end, b.end) - max($0.start, b.start))
@@ -2496,6 +2516,7 @@ extension SurveyRecord {
             }
         }
         var plan = self
+        plan.openings = originalCuts
         if let replaced { plan.openings[replaced] = cut } else { plan.openings.append(cut) }
         var updated = typed
         if let index = updated.firstIndex(where: { $0.id == item.id }) { updated[index] = item }
