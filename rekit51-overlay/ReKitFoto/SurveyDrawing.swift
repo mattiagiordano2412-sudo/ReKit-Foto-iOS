@@ -226,15 +226,54 @@ struct SurveySharedWall {
     }
 
     static func placement(moving: SurveyWallFace, fixed: SurveyWallFace, thickness: Double,
-                          movingDoor: SurveyWall?, fixedDoor: SurveyWall?) -> (angle: Double, from: SurveyPoint, to: SurveyPoint) {
+                          movingDoors: [SurveyWall], fixedDoors: [SurveyWall]) -> (angle: Double, from: SurveyPoint, to: SurveyPoint) {
         let a = moving.outward, b = fixed.outward
         let angle = atan2(a.z * b.x - a.x * b.z, -a.x * b.x - a.z * b.z)
         func midpoint(_ wall: SurveyWall) -> SurveyPoint {
             .init(x: (wall.x1 + wall.x2) / 2, z: (wall.z1 + wall.z2) / 2)
         }
-        let from = midpoint(movingDoor ?? moving.interior)
-        let target = midpoint(fixedDoor ?? fixed.interior)
-        return (angle, from, .init(x: target.x + b.x * thickness, z: target.z + b.z * thickness))
+        let from = midpoint(moving.interior), target = midpoint(fixed.interior)
+        let ux = (fixed.interior.x2 - fixed.interior.x1) / fixed.interior.length
+        let uz = (fixed.interior.z2 - fixed.interior.z1) / fixed.interior.length
+        let rotation = SurveyRoomPlacement.Pose(angle: angle, x: 0, z: 0)
+        func offsets(_ doors: [SurveyWall], from origin: SurveyPoint, rotating: Bool) -> [(position: Double, width: Double)] {
+            doors.map { door in
+                let center = midpoint(door)
+                let local = SurveyPoint(x: center.x - origin.x, z: center.z - origin.z)
+                let point = rotating ? rotation.point(local) : local
+                return (point.x * ux + point.z * uz, door.length)
+            }
+        }
+        let source = offsets(movingDoors, from: from, rotating: true)
+        let reference = offsets(fixedDoors, from: target, rotating: false)
+        func compatible(_ a: Double, _ b: Double) -> Bool { min(a, b) >= 0.65 * max(a, b) }
+        let proposals = source.flatMap { a in
+            reference.filter { compatible(a.width, $0.width) }.map { $0.position - a.position }
+        }
+        var longitudinal = 0.0
+        if source.count == 1, reference.count == 1 {
+            longitudinal = proposals.first ?? 0
+        } else {
+            var best = 0
+            for shift in proposals {
+                var used = Set<Int>()
+                for door in source {
+                    if let neighbor = reference.indices.filter({
+                        !used.contains($0) && compatible(door.width, reference[$0].width)
+                            && abs(door.position + shift - reference[$0].position) <= 0.15
+                    }).min(by: {
+                        abs(door.position + shift - reference[$0].position) < abs(door.position + shift - reference[$1].position)
+                    }) { used.insert(neighbor) }
+                }
+                if used.count > best || (used.count == best && abs(shift) < abs(longitudinal)) {
+                    best = used.count
+                    longitudinal = shift
+                }
+            }
+            if best < 2 && abs(longitudinal) > 0.30 { longitudinal = 0 }
+        }
+        return (angle, from, .init(x: target.x + b.x * thickness + ux * longitudinal,
+                                    z: target.z + b.z * thickness + uz * longitudinal))
     }
 
     static func find(in faces: [SurveyWallFace], sections: [Range<Int>], heights: [Double] = []) -> [Self] {

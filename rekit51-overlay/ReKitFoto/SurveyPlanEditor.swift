@@ -2026,17 +2026,9 @@ struct SurveyPlanEditor: View {
         func doors(on index: Int) -> [SurveyWall] {
             typed.filter { $0.wallIndex == index && $0.kind.isDoor }.compactMap { $0.symbol(in: record.walls)?.cut }
         }
-        let movingDoors = doors(on: selected), fixedDoors = doors(on: anchor)
-        let pair: (SurveyWall, SurveyWall)?
-        if movingDoors.count == 1, fixedDoors.count == 1,
-           let a = movingDoors.first, let b = fixedDoors.first, min(a.length, b.length) >= max(a.length, b.length) * 0.65 {
-            pair = (a, b)
-        } else {
-            pair = nil
-        }
         let faces = record.wallFaces
         let join = SurveySharedWall.placement(moving: faces[selected], fixed: faces[anchor], thickness: spacing,
-                                             movingDoor: pair?.0, fixedDoor: pair?.1)
+                                             movingDoors: doors(on: selected), fixedDoors: doors(on: anchor))
         transformRooms([roomIndex], angle: join.angle, from: (join.from.x, join.from.z), to: (join.to.x, join.to.z)) {
             if $0.wallThicknesses == nil { $0.wallThicknesses = [:] }
             $0.wallThicknesses?[selected] = spacing

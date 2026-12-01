@@ -158,7 +158,7 @@ import Foundation
         let movingDoor = SurveyOpening(wallIndex: 7, kind: .door, offset: 0.6, width: 0.85)
         let sourceFaces = SurveyWallFace.build(walls: twoRooms, depths: [], sections: partitions)
         let join = SurveySharedWall.placement(moving: sourceFaces[7], fixed: sourceFaces[1], thickness: 0.18,
-            movingDoor: movingDoor.symbol(in: twoRooms)?.cut, fixedDoor: fixedDoor.symbol(in: twoRooms)?.cut)
+            movingDoors: [movingDoor.symbol(in: twoRooms)!.cut], fixedDoors: [fixedDoor.symbol(in: twoRooms)!.cut])
         let rotatedOrigin = SurveyRoomPlacement.Pose(angle: join.angle, x: 0, z: 0).point(join.from)
         let transform = SurveyRoomPlacement.Pose(angle: join.angle, x: join.to.x - rotatedOrigin.x, z: join.to.z - rotatedOrigin.z)
         let joinedRooms = fixedRoom + movingRoom.map(transform.wall)
@@ -180,6 +180,15 @@ import Foundation
         let partial = presentation.pieces(for: 7, cuts: [])
         precondition(partial.count == 1 && partial[0].length > 0.05 && partial[0].length < 0.40)
         precondition(presentation.outline(of: partial[0], on: 7).count == 2)
+
+        let fixedRun = SurveyWall(x1: 4, z1: 0, x2: 4, z2: 6)
+        let movingRun = SurveyWall(x1: 8, z1: 6, x2: 8, z2: 0)
+        let doorPattern = SurveySharedWall.placement(
+            moving: .init(interior: movingRun, outward: .init(x: -1, z: 0), depth: 0.15),
+            fixed: .init(interior: fixedRun, outward: .init(x: 1, z: 0), depth: 0.15), thickness: 0.20,
+            movingDoors: [movingRun.portion(1.0, 1.8), movingRun.portion(3.0, 3.8)],
+            fixedDoors: [fixedRun.portion(1.8, 2.6), fixedRun.portion(3.8, 4.6)])
+        precondition(abs(doorPattern.to.z - doorPattern.from.z + 0.4) < 0.001)
 
         let full = fixedRoom + footprint(x: 4.25, z: 0, width: 2, depth: 3)
         let thickerFaces = SurveyWallFace.build(walls: full, depths: Array(repeating: 0.25, count: 8), sections: partitions)
