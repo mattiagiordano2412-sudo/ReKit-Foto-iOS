@@ -103,6 +103,9 @@ import Foundation
         precondition(steppedQuotes.map(\.value) == [4, 6])
         precondition(steppedQuotes.map(\.label) == [.init(x: 4, z: 1.5), .init(x: 6, z: 5)])
         let fixedWall = SurveyWall(x1: 0, z1: 2, x2: 5, z2: 2)
+        let corner = SurveyPoint(x: 5, z: 2)
+        precondition(fixedWall.perpendicularEnd(from: corner, toward: .init(x: 8, z: 6)) == .init(x: 5, z: 6))
+        precondition(fixedWall.perpendicularEnd(from: corner, toward: .init(x: 8, z: -1)) == .init(x: 5, z: -1))
         let tiltedWall = SurveyWall(x1: 8, z1: 4, x2: 11, z2: 8)
         let alignment = SurveyWall.alignment(on: fixedWall, moving: tiltedWall)!
         let dx = tiltedWall.x2 - tiltedWall.x1, dz = tiltedWall.z2 - tiltedWall.z1

@@ -46,6 +46,14 @@ struct SurveyWall: Codable {
 }
 
 extension SurveyWall {
+    func perpendicularEnd(from start: SurveyPoint, toward point: SurveyPoint) -> SurveyPoint? {
+        let size = length
+        guard size.isFinite, size >= 0.09 else { return nil }
+        let nx = -(z2 - z1) / size, nz = (x2 - x1) / size
+        let distance = (point.x - start.x) * nx + (point.z - start.z) * nz
+        return .init(x: start.x + nx * distance, z: start.z + nz * distance)
+    }
+
     static func alignment(on fixed: SurveyWall, moving: SurveyWall)
         -> (angle: Double, origin: SurveyPoint, destination: SurveyPoint)? {
         guard fixed.length > 0.09, moving.length > 0.09 else { return nil }
@@ -164,21 +172,34 @@ struct SurveyWallQuote: Identifiable {
     var referenceAnchor: SurveyPoint? = nil
     var id: String { "\(kind)-\(wall)-\(reference)" }
 
-    static func angles(walls: [SurveyWall], sections: [Range<Int>], selected: Int?) -> [Self] {
-        let ranges = sections.isEmpty ? [walls.indices] : sections
+    static func angles(walls: [SurveyWall], sections: [Range<Int>], selected: Int?,
+                       faces: [SurveyWallFace] = []) -> [Self] {
+        let covered = Set(sections.flatMap { $0 })
+        let hasUnassigned = walls.indices.contains { !covered.contains($0) }
+        let ranges = sections.isEmpty ? [walls.indices] : sections + (hasUnassigned ? [walls.indices] : [])
         var quotes: [Self] = []
-        for range in ranges {
-            let polygon = SurveyOutline.corners(Array(walls[range]))
+        for (index, range) in ranges.enumerated() {
+            let supplemental = !sections.isEmpty && index >= sections.count
+            let polygon = supplemental ? [] : SurveyOutline.corners(Array(walls[range]))
             for i in range where selected == nil || selected == i {
                 let a = walls[i]
                 guard a.length > 0.05 else { continue }
                 for j in range where j != i && (selected != nil || j > i) {
+                    if supplemental && covered.contains(i) && covered.contains(j) { continue }
                     let b = walls[j]
                     guard b.length > 0.05 else { continue }
                     let ends = [SurveyPoint(x: a.x1, z: a.z1), SurveyPoint(x: a.x2, z: a.z2)]
                     let other = [SurveyPoint(x: b.x1, z: b.z1), SurveyPoint(x: b.x2, z: b.z2)]
-                    guard let k = ends.firstIndex(where: { p in other.contains { p.distance(to: $0) < 0.08 } }),
-                          let l = other.firstIndex(where: { $0.distance(to: ends[k]) < 0.08 }) else { continue }
+                    let aCorners = faces.indices.contains(i) ? faces[i].corners(of: a) : []
+                    let bCorners = faces.indices.contains(j) ? faces[j].corners(of: b) : []
+                    func touches(_ k: Int, _ l: Int) -> Bool {
+                        if ends[k].distance(to: other[l]) < 0.08 { return true }
+                        guard supplemental || sections.isEmpty else { return false }
+                        return (bCorners.count == 4 && ends[k].distance(to: bCorners[3 - l]) < 0.004)
+                            || (aCorners.count == 4 && other[l].distance(to: aCorners[3 - k]) < 0.004)
+                    }
+                    guard let k = ends.indices.first(where: { k in other.indices.contains { touches(k, $0) } }),
+                          let l = other.indices.first(where: { touches(k, $0) }) else { continue }
                     let p = ends[k], q = ends[1 - k], r = other[1 - l], o = other[l]
                     let start = atan2(r.z - o.z, r.x - o.x)
                     let delta = atan2(q.z - p.z, q.x - p.x) - start
@@ -1047,10 +1068,10 @@ struct SurveyClip: Codable, Identifiable {
 
 struct SurveySpace: Codable {
     var name: String
-    let wallStart: Int
-    let wallCount: Int
+    var wallStart: Int
+    var wallCount: Int
     let method: String
-    let areaM2: Double?
+    var areaM2: Double?
     var openingStart: Int?
     var openingCount: Int?
     var raiTarget: Int?

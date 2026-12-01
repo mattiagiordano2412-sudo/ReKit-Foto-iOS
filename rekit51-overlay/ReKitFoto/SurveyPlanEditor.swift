@@ -18,7 +18,9 @@ struct SurveyPlanEditor: View {
     @State private var selectedObjects: Set<UUID> = []
     @State private var confirmFurnitureDeletion = false
     @State private var drawingWall = false
+    @State private var checkedRoomContours = false
     @State private var newWallStart: SurveyPoint?
+    @State private var perpendicularWall = false
     @State private var newWallThickness = "0,11"
     @State private var multiSelect = false
     @State private var previewModel: URL?
@@ -150,11 +152,13 @@ struct SurveyPlanEditor: View {
                 if drawingWall {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(newWallStart == nil ? "Tocca lo spigolo di partenza." : "Tocca lo spigolo di arrivo.")
+                            Text(wallDrawingPrompt)
                                 .font(.subheadline)
                             Spacer()
                             Button("Annulla", action: cancelWallDrawing)
                         }
+                        Toggle("Perpendicolare alla parete \(selected + 1)", isOn: $perpendicularWall)
+                            .onChange(of: perpendicularWall) { _ in newWallStart = nil }
                         DistoDistanceField(title: "Spessore parete (m)", text: $newWallThickness, connection: disto,
                                            identifier: "surveyNewWallThickness")
                     }.padding(.horizontal, 10).padding(.vertical, 4)
@@ -263,6 +267,14 @@ struct SurveyPlanEditor: View {
                         .disabled(redoHistory.isEmpty)
                     Spacer()
                 }
+            }
+            .onAppear {
+                guard !checkedRoomContours else { return }
+                checkedRoomContours = true
+                var repaired = record
+                var changed = false
+                while recoverClosedRooms(&repaired) != nil { changed = true }
+                if changed { update { $0 = repaired } }
             }
             .onChange(of: dragMode) { _ in
                 cancelWallDrawing()
@@ -456,6 +468,7 @@ struct SurveyPlanEditor: View {
                      roomRotated: rotateActiveRoom,
                      wallSnapPoints: drawingWall ? wallSnapPoints : nil,
                      wallSketchStart: newWallStart,
+                     wallSketchFreeEnd: perpendicularWall && newWallStart != nil,
                      wallSketchPicked: pickWallSketchPoint)
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .accessibilityElement(children: .contain).accessibilityIdentifier("surveyEditorCanvas")
@@ -478,11 +491,11 @@ struct SurveyPlanEditor: View {
             }
         }
         var quotes = showWallAngles
-            ? SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: nil) : []
+            ? SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: nil, faces: record.wallFaces) : []
         if let activeWall, record.walls.indices.contains(activeWall) {
             if showWallAngles {
                 quotes.removeAll { $0.wall == activeWall || $0.reference == activeWall }
-                quotes += SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: activeWall)
+                quotes += SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: activeWall, faces: record.wallFaces)
             }
             quotes += SurveyWallQuote.distances(walls: record.walls, selected: activeWall, range: record.walls.indices)
         }
@@ -958,8 +971,17 @@ struct SurveyPlanEditor: View {
         selectedObjects.subtract(ids)
     }
 
+    private var wallDrawingPrompt: String {
+        if newWallStart == nil { return "Tocca lo spigolo di partenza." }
+        return perpendicularWall ? "Tocca in pianta per definire lunghezza e verso." : "Tocca lo spigolo di arrivo."
+    }
+
     private var wallSnapPoints: [SurveyPoint] {
-        record.wallFaces.flatMap { $0.corners(of: $0.interior) }.reduce(into: []) { points, point in
+        let faces = record.wallFaces
+        if perpendicularWall, faces.indices.contains(selected) {
+            return faces[selected].corners(of: faces[selected].interior)
+        }
+        return faces.flatMap { $0.corners(of: $0.interior) }.reduce(into: []) { points, point in
             if !points.contains(where: { $0.distance(to: point) < 0.001 }) { points.append(point) }
         }
     }
@@ -973,6 +995,7 @@ struct SurveyPlanEditor: View {
         measureFocused = false
         newWallStart = nil
         newWallThickness = "0,11"
+        perpendicularWall = false
         drawingWall = true
     }
 
@@ -984,8 +1007,15 @@ struct SurveyPlanEditor: View {
     private func pickWallSketchPoint(_ point: SurveyPoint) {
         guard drawingWall else { return }
         guard let start = newWallStart else { newWallStart = point; return }
-        let wall = SurveyWall(x1: start.x, z1: start.z, x2: point.x, z2: point.z)
-        guard wall.length >= 0.09 else { error = "Scegli un altro spigolo, ad almeno 9 cm dal primo."; return }
+        let end: SurveyPoint
+        if perpendicularWall {
+            guard let reference = selectedWall, let projected = reference.perpendicularEnd(from: start, toward: point) else { return }
+            end = projected
+        } else {
+            end = point
+        }
+        let wall = SurveyWall(x1: start.x, z1: start.z, x2: end.x, z2: end.z)
+        guard wall.length >= 0.09 else { error = "La parete deve essere lunga almeno 9 cm."; return }
         guard !record.walls.contains(where: { sameCut($0, wall) }) else {
             error = "Esiste già una parete tra questi spigoli."
             return
@@ -995,14 +1025,87 @@ struct SurveyPlanEditor: View {
             return
         }
         let index = record.walls.count
+        var selectedIndex = index
         update { plan in
             plan.walls.append(wall)
             var depths = plan.wallThicknesses ?? [:]
             depths[index] = depth
             plan.wallThicknesses = depths
+            selectedIndex = recoverClosedRooms(&plan, preferredWall: index) ?? index
         }
         cancelWallDrawing()
-        pickWall(index)
+        pickWall(selectedIndex)
+    }
+
+    // Room geometry is stored as a contiguous interval of wall indices.
+    private func recoverClosedRooms(_ plan: inout SurveyRecord, preferredWall: Int? = nil) -> Int? {
+        var rooms = plan.rooms ?? []
+        let covered = Set(plan.wallSections.flatMap { $0 })
+        let free = plan.walls.indices.filter { !covered.contains($0) }
+        guard !free.isEmpty else { return nil }
+
+        for index in rooms.indices {
+            let room = rooms[index]
+            guard room.wallStart >= 0, room.wallStart <= plan.walls.count, room.wallCount >= 2,
+                  room.wallCount <= plan.walls.count - room.wallStart else { continue }
+            let end = room.wallStart + room.wallCount
+            let walls = Array(plan.walls[room.wallStart..<end])
+            guard closedArea(walls) == nil else { continue }
+            let candidates = preferredWall.map { free.contains($0) ? [$0] : [] } ?? free
+            for closing in candidates {
+                guard let area = closedArea(walls + [plan.walls[closing]]), area >= 0.1 else { continue }
+                if closing != end {
+                    var order = Array(plan.walls.indices)
+                    order.remove(at: closing)
+                    let destination = closing < end ? end - 1 : end
+                    order.insert(closing, at: destination)
+                    let positions = Dictionary(uniqueKeysWithValues: order.enumerated().map { ($0.element, $0.offset) })
+                    plan.walls = order.map { plan.walls[$0] }
+                    func remap<Value>(_ values: [Int: Value]?) -> [Int: Value]? {
+                        values?.reduce(into: [:]) { result, pair in
+                            if let new = positions[pair.key] { result[new] = pair.value }
+                        }
+                    }
+                    plan.wallPhotos = remap(plan.wallPhotos)
+                    plan.wallThicknesses = remap(plan.wallThicknesses)
+                    plan.measuredWallHeights = remap(plan.measuredWallHeights)
+                    plan.editedWallHeights = remap(plan.editedWallHeights)
+                    plan.specifiedOpenings = plan.specifiedOpenings?.map { opening in
+                        var updated = opening
+                        updated.wallIndex = positions[opening.wallIndex] ?? opening.wallIndex
+                        return updated
+                    }
+                    plan.dimensionOffsets = plan.dimensionOffsets?.reduce(into: [:]) { result, pair in
+                        let key = pair.key
+                        if key.hasPrefix("wall:"), let old = Int(key.dropFirst(5)), let new = positions[old] {
+                            result["wall:\(new)"] = pair.value
+                        } else { result[key] = pair.value }
+                    }
+                    for roomIndex in rooms.indices {
+                        rooms[roomIndex].wallStart = positions[rooms[roomIndex].wallStart] ?? rooms[roomIndex].wallStart
+                    }
+                }
+                rooms[index].wallCount += 1
+                rooms[index].areaM2 = area
+                plan.rooms = rooms
+                refreshRoomArea(&plan)
+                return rooms[index].wallStart + rooms[index].wallCount - 1
+            }
+        }
+
+        guard free.count >= 3, let first = free.first, free == Array(first..<plan.walls.count),
+              let area = closedArea(Array(plan.walls[first...])), area >= 0.1 else { return nil }
+        rooms.append(.init(name: "Locale \(rooms.count + 1)", wallStart: first, wallCount: free.count,
+                           method: "Disegno in pianta", areaM2: area))
+        plan.rooms = rooms
+        refreshRoomArea(&plan)
+        return preferredWall ?? free.last
+    }
+
+    private func refreshRoomArea(_ plan: inout SurveyRecord) {
+        let rooms = plan.rooms ?? []
+        let areas = rooms.compactMap(\.areaM2)
+        plan.areaM2 = areas.count == rooms.count ? areas.reduce(0, +) : nil
     }
 
     private func dragElement(_ target: SurveyCanvas.Target, offset: SurveyPoint) {
@@ -1126,19 +1229,22 @@ struct SurveyPlanEditor: View {
                         }
                     } label: { Label("Riferimento", systemImage: "scope") }
                     .accessibilityValue(adjacentRoom.flatMap { rooms.indices.contains($0) ? rooms[$0].name : nil } ?? "")
-                    Button("Allinea locali") {
-                        guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }
-                        alignmentWall = moving.first ?? 0
-                        alignmentReference = fixed.first ?? 0
-                        showRoomAlignment = true
-                    }.buttonStyle(.bordered)
+
                 }
             }.padding(.horizontal, 10)
             Text("Trascina il locale per spostarlo. Trascina ↻ per ruotarlo.")
                 .font(.footnote).foregroundStyle(.secondary)
         } else {
-            Text("Tocca un locale per selezionarlo.").font(.footnote).foregroundStyle(.secondary)
+            Text("Tocca il locale da spostare.").font(.footnote).foregroundStyle(.secondary)
         }
+        Button("Allinea locali") {
+            guard let moving = activeRange, let fixed = wallRange(for: adjacentRoom) else { return }
+            alignmentWall = moving.first ?? 0
+            alignmentReference = fixed.first ?? 0
+            showRoomAlignment = true
+        }.buttonStyle(.bordered)
+            .disabled(activeRoom == nil || wallRange(for: adjacentRoom) == nil)
+            .accessibilityHint("Seleziona in pianta il locale da spostare e un locale di riferimento.")
     }
 
     private var roomAlignmentForm: some View {

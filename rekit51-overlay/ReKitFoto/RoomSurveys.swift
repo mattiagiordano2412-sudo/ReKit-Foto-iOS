@@ -589,6 +589,7 @@ struct SurveyCanvas: View {
     var roomRotated: ((Double) -> Void)?
     var wallSnapPoints: [SurveyPoint]?
     var wallSketchStart: SurveyPoint?
+    var wallSketchFreeEnd = false
     var wallSketchPicked: ((SurveyPoint) -> Void)?
     @GestureState private var roomRotation = 0.0
     @State private var dimensionDrag: (key: String, direction: CGVector)?
@@ -888,6 +889,10 @@ struct SurveyCanvas: View {
     private func pick(at location: CGPoint, size: CGSize) {
         guard let projection = fit(size) else { return }
         if let candidates = wallSnapPoints {
+            if wallSketchFreeEnd {
+                wallSketchPicked?(projection.world(location))
+                return
+            }
             let nearest = candidates.map { point -> (SurveyPoint, CGFloat) in
                 let screen = projection.point(point.x, point.z)
                 return (point, hypot(screen.x - location.x, screen.y - location.y))
