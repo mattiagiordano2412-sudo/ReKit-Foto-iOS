@@ -427,6 +427,7 @@ struct SurveyDetail: View {
     @State private var problem = ""
     @State private var status = ""
     @State private var delivering = false
+    @State private var checkedMergedRoomPositions = false
 
     init(record: SurveyRecord, videoFolder: URL, saveEdits: ((SurveyRecord) throws -> Void)? = nil,
          otherPlans: [SurveyRecord] = [], onScan: ((SurveyRecord) -> Void)? = nil,
@@ -591,6 +592,11 @@ struct SurveyDetail: View {
             if !status.isEmpty { Text(status) }
         }
         .navigationTitle(record.name)
+        .onAppear {
+            guard !checkedMergedRoomPositions else { return }
+            checkedMergedRoomPositions = true
+            record = record.restoringMergedRoomPositions()
+        }
         .confirmationDialog("Aggiungi locali dal rilievo", isPresented: $choosePlan, titleVisibility: .visible) {
             ForEach(availablePlans) { other in
                 Button(other.name) { saveRecord(record.appending(other, includeVideos: false)) }

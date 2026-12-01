@@ -105,6 +105,8 @@ struct SurveyWallFace {
     let depth: Double
     var jointStart: SurveyPoint? = nil
     var jointEnd: SurveyPoint? = nil
+    var closesStart = false
+    var closesEnd = false
 
     func center(of piece: SurveyWall) -> SurveyPoint {
         .init(x: (piece.x1 + piece.x2) / 2 + outward.x * depth / 2,
@@ -119,6 +121,21 @@ struct SurveyWallFace {
         let first = a.distance(to: .init(x: interior.x1, z: interior.z1)) < 0.001 ? jointStart : nil
         let last = b.distance(to: .init(x: interior.x2, z: interior.z2)) < 0.001 ? jointEnd : nil
         return [a, b, last ?? outer(b), first ?? outer(a)]
+    }
+
+    func outline(of piece: SurveyWall) -> [SurveyWall] {
+        let c = corners(of: piece)
+        func edge(_ a: Int, _ b: Int) -> SurveyWall {
+            .init(x1: c[a].x, z1: c[a].z, x2: c[b].x, z2: c[b].z)
+        }
+        var result = [edge(0, 1), edge(2, 3)]
+        if !closesEnd || c[1].distance(to: .init(x: interior.x2, z: interior.z2)) >= 0.001 {
+            result.append(edge(1, 2))
+        }
+        if !closesStart || c[0].distance(to: .init(x: interior.x1, z: interior.z1)) >= 0.001 {
+            result.append(edge(3, 0))
+        }
+        return result
     }
 
     static func build(walls: [SurveyWall], depths: [Double], sections: [Range<Int>] = []) -> [SurveyWallFace] {
@@ -151,19 +168,23 @@ struct SurveyWallFace {
         }
         let owners = Dictionary(ranges.enumerated().flatMap { owner, range in range.map { ($0, owner) } },
                                 uniquingKeysWith: { first, _ in first })
+        func nearestEnd(of wall: SurveyWall, to point: SurveyPoint) -> SurveyPoint {
+            let a = SurveyPoint(x: wall.x1, z: wall.z1), b = SurveyPoint(x: wall.x2, z: wall.z2)
+            return a.distance(to: point) <= b.distance(to: point) ? a : b
+        }
+        func neighbors(at point: SurveyPoint, of index: Int) -> [Int] {
+            let adjacent = walls.indices.filter { other in
+                other != index && nearestEnd(of: walls[other], to: point).distance(to: point)
+                    < (owners[index] == owners[other] ? 0.04 : 0.001)
+            }
+            let sameRoom = adjacent.filter { owners[$0] == owners[index] }
+            return sameRoom.isEmpty ? adjacent : sameRoom
+        }
         for index in walls.indices {
             let face = faces[index], wall = face.interior
-            func joint(_ x: Double, _ z: Double) -> SurveyPoint? {
+            func joint(_ x: Double, _ z: Double) -> (point: SurveyPoint, closed: Bool)? {
                 let point = SurveyPoint(x: x, z: z)
-                let adjacent = walls.indices.filter { candidate in
-                    guard candidate != index else { return false }
-                    let edge = walls[candidate]
-                    let gap = min(point.distance(to: .init(x: edge.x1, z: edge.z1)),
-                                  point.distance(to: .init(x: edge.x2, z: edge.z2)))
-                    return gap < (owners[index] == owners[candidate] ? 0.04 : 0.001)
-                }
-                let sameRoom = adjacent.filter { owners[$0] == owners[index] }
-                let candidates = sameRoom.isEmpty ? adjacent : sameRoom
+                let candidates = neighbors(at: point, of: index)
                 guard candidates.count == 1, let other = candidates.first else { return nil }
                 let neighbor = faces[other]
                 let a = face.outward, b = neighbor.outward
@@ -173,11 +194,15 @@ struct SurveyWallFace {
                 let deltaX = (face.depth * b.z - neighborDepth * a.z) / determinant
                 let deltaZ = (a.x * neighborDepth - b.x * face.depth) / determinant
                 guard hypot(deltaX, deltaZ) <= 3 * max(face.depth, neighbor.depth) else { return nil }
-                return .init(x: x + deltaX, z: z + deltaZ)
+                let endpoint = nearestEnd(of: neighbor.interior, to: point)
+                let closed = point.distance(to: endpoint) < 0.001 && neighbors(at: endpoint, of: other) == [index]
+                return (.init(x: x + deltaX, z: z + deltaZ), closed)
             }
             let start = joint(wall.x1, wall.z1), end = joint(wall.x2, wall.z2)
-            faces[index].jointStart = start
-            faces[index].jointEnd = end
+            faces[index].jointStart = start?.point
+            faces[index].jointEnd = end?.point
+            faces[index].closesStart = start?.closed == true
+            faces[index].closesEnd = end?.closed == true
         }
         return faces
     }
@@ -592,6 +617,218 @@ struct SurveyGeometry: Codable {
     }
 }
 
+struct SurveyRoomPlacement {
+    let wallRange: Range<Int>
+    let openingRange: Range<Int>
+    let pose: Pose
+
+    struct Pose {
+        let angle: Double
+        let x: Double
+        let z: Double
+        private let c: Double
+        private let s: Double
+
+        static let identity = Self(angle: 0, x: 0, z: 0)
+
+        init(angle: Double, x: Double, z: Double) {
+            self.angle = angle
+            self.x = x
+            self.z = z
+            c = cos(angle)
+            s = sin(angle)
+        }
+
+        var isIdentity: Bool { angle == 0 && x == 0 && z == 0 }
+
+        func point(_ position: SurveyPoint) -> SurveyPoint {
+            .init(x: c * position.x - s * position.z + x, z: s * position.x + c * position.z + z)
+        }
+
+        func wall(_ wall: SurveyWall) -> SurveyWall {
+            let a = point(.init(x: wall.x1, z: wall.z1)), b = point(.init(x: wall.x2, z: wall.z2))
+            return .init(x1: a.x, z1: a.z, x2: b.x, z2: b.z)
+        }
+    }
+
+    private struct Guide {
+        let x: Double
+        let z: Double
+        let ux: Double
+        let uz: Double
+        let length: Double
+        let heading: Double
+
+        init?(_ wall: SurveyWall) {
+            let length = wall.length
+            guard length.isFinite, length >= 0.09 else { return nil }
+            x = wall.x1
+            z = wall.z1
+            ux = (wall.x2 - x) / length
+            uz = (wall.z2 - z) / length
+            heading = atan2(uz, ux)
+            self.length = length
+        }
+
+        func squaredGap(to point: SurveyPoint) -> Double {
+            let dx = point.x - x, dz = point.z - z
+            let along = min(length, max(0, dx * ux + dz * uz))
+            let u = dx - along * ux, v = dz - along * uz
+            return u * u + v * v
+        }
+
+        func isAcross(_ other: Guide) -> Bool {
+            abs(ux * other.ux + uz * other.uz) < 0.55
+        }
+    }
+
+    // Fit each room's rigid pose against the fused plan. Apertures help distinguish similarly shaped rooms.
+    static func recover(walls: [SurveyWall], openings: [SurveyWall], rooms: [SurveySpace],
+                        reference: SurveyGeometry) -> [Self]? {
+        guard rooms.count > 1, reference.walls.count >= 4 else { return nil }
+        let guides = reference.walls.compactMap(Guide.init)
+        let apertures = reference.openings.compactMap(Guide.init)
+        let anchors = Array(guides.filter { $0.length >= 0.60 }.sorted { $0.length > $1.length }.prefix(36))
+        var wallStart = 0, openingStart = 0
+        var placements: [Self] = []
+        var footprints: [[SurveyPoint]] = []
+        let identity = Pose.identity
+        for room in rooms {
+            guard room.wallStart == wallStart, room.wallCount >= 3, room.wallCount <= walls.count - wallStart,
+                  room.openingStart == openingStart, let count = room.openingCount,
+                  count >= 0, count <= openings.count - openingStart
+            else { return nil }
+            let wallRange = wallStart..<(wallStart + room.wallCount)
+            let openingRange = openingStart..<(openingStart + count)
+            let local = Array(walls[wallRange])
+            let localGuides = local.compactMap(Guide.init)
+            let localOpenings = openings[openingRange].compactMap(Guide.init)
+            let pose: Pose
+            if fit(localGuides, to: guides, using: identity, tolerance: 0.23) >= 0.82 {
+                pose = identity
+            } else {
+                guard let match = recoveredPose(localGuides, localOpenings, anchors: anchors,
+                                                guides: guides, openings: apertures)
+                else { return nil }
+                pose = match
+            }
+            let outline = SurveyOutline.corners(local)
+            if !outline.isEmpty {
+                let footprint = outline.map(pose.point)
+                guard !footprints.contains(where: { overlaps(footprint, $0) }) else { return nil }
+                footprints.append(footprint)
+            }
+            placements.append(.init(wallRange: wallRange, openingRange: openingRange, pose: pose))
+            wallStart = wallRange.upperBound
+            openingStart = openingRange.upperBound
+        }
+        guard wallStart == walls.count, openingStart == openings.count else { return nil }
+        return placements
+    }
+
+    private static func recoveredPose(_ local: [Guide], _ localOpenings: [Guide], anchors: [Guide],
+                                      guides: [Guide], openings: [Guide]) -> Pose? {
+        struct Key: Hashable { let angle: Int; let x: Int; let z: Int }
+        let longest = Array(local.filter { $0.length >= 0.60 }.sorted { $0.length > $1.length }.prefix(6))
+        let hasOpenings = !localOpenings.isEmpty && !openings.isEmpty
+        var tested: Set<Key> = []
+        var candidates: [(pose: Pose, score: Double)] = []
+        for (index, first) in longest.enumerated() {
+            for second in longest.dropFirst(index + 1) where first.isAcross(second) {
+                for a in anchors {
+                    let delta = a.heading - first.heading
+                    let angle = atan2(sin(2 * delta), cos(2 * delta)) / 2
+                    guard abs(angle) <= 0.28 else { continue }
+                    let rotation = Pose(angle: angle, x: 0, z: 0)
+                    let p = rotation.point(.init(x: first.x, z: first.z))
+                    let q = rotation.point(.init(x: second.x, z: second.z))
+                    for b in anchors where a.isAcross(b) && abs(cos(b.heading - second.heading - angle)) >= 0.96 {
+                        let u = -(a.x - p.x) * a.uz + (a.z - p.z) * a.ux
+                        let v = -(b.x - q.x) * b.uz + (b.z - q.z) * b.ux
+                        let determinant = a.ux * b.uz - a.uz * b.ux
+                        let x = (u * b.ux - a.ux * v) / determinant
+                        let z = (b.uz * u - a.uz * v) / determinant
+                        guard abs(x) < 1000, abs(z) < 1000 else { continue }
+                        let key = Key(angle: Int((angle * 500).rounded()), x: Int((x * 100).rounded()),
+                                      z: Int((z * 100).rounded()))
+                        guard tested.insert(key).inserted else { continue }
+                        let pose = Pose(angle: angle, x: x, z: z)
+                        let walls = fit(local, to: guides, using: pose, tolerance: 0.23)
+                        guard walls >= 0.68 else { continue }
+                        let score = hasOpenings
+                            ? walls * 0.85 + fit(localOpenings, to: openings, using: pose, tolerance: 0.43) * 0.15
+                            : walls
+                        candidates.append((pose, score))
+                    }
+                }
+            }
+        }
+        guard let best = candidates.max(by: { $0.score < $1.score }), best.score >= 0.76,
+              let localCenter = local.first.map({ SurveyPoint(x: $0.x, z: $0.z) })
+        else { return nil }
+        let destination = best.pose.point(localCenter)
+        guard !candidates.contains(where: {
+            $0.score > best.score - 0.085 && $0.pose.point(localCenter).distance(to: destination) > 0.60
+        }) else { return nil }
+        return best.pose
+    }
+
+    private static func fit(_ local: [Guide], to reference: [Guide], using pose: Pose, tolerance: Double) -> Double {
+        var score = 0.0, total = 0.0
+        for edge in local {
+            let near = reference.filter { abs(cos($0.heading - edge.heading - pose.angle)) >= 0.96 }
+            total += edge.length
+            for t in [0.1, 0.3, 0.5, 0.7, 0.9] {
+                let point = pose.point(.init(x: edge.x + edge.ux * edge.length * t, z: edge.z + edge.uz * edge.length * t))
+                let error = near.reduce(Double.infinity) { min($0, $1.squaredGap(to: point)) }
+                score += exp(-error / (tolerance * tolerance)) * edge.length
+            }
+        }
+        return total > 0 ? score / (5 * total) : 0
+    }
+
+    private static func overlaps(_ a: [SurveyPoint], _ b: [SurveyPoint]) -> Bool {
+        func extent(_ polygon: [SurveyPoint]) -> (x: ClosedRange<Double>, z: ClosedRange<Double>, area: Double) {
+            let x = polygon.map(\.x), z = polygon.map(\.z)
+            let area = abs(polygon.indices.reduce(0.0) { sum, index in
+                let next = (index + 1) % polygon.count
+                return sum + x[index] * z[next] - x[next] * z[index]
+            }) / 2
+            return ((x.min() ?? 0)...(x.max() ?? 0), (z.min() ?? 0)...(z.max() ?? 0), area)
+        }
+        let first = extent(a), second = extent(b)
+        let x = max(first.x.lowerBound, second.x.lowerBound), z = max(first.z.lowerBound, second.z.lowerBound)
+        let width = min(first.x.upperBound, second.x.upperBound) - x
+        let depth = min(first.z.upperBound, second.z.upperBound) - z
+        guard width > 0, depth > 0, width * depth > 0.15 * min(first.area, second.area) else { return false }
+        let grid = 10
+        var hits = 0
+        for i in 0..<grid {
+            for j in 0..<grid {
+                let p = SurveyPoint(x: x + (Double(i) + 0.5) * width / Double(grid),
+                                    z: z + (Double(j) + 0.5) * depth / Double(grid))
+                if SurveyOutline.contains(p, in: a) && SurveyOutline.contains(p, in: b) { hits += 1 }
+            }
+        }
+        return Double(hits) * width * depth / Double(grid * grid) > 0.15 * min(first.area, second.area)
+    }
+
+    static func apply(_ placements: [Self], walls: inout [SurveyWall], openings: inout [SurveyWall],
+                      furniture: inout [SurveyFurniture], meshes: inout [SurveyMesh]) {
+        for (index, placement) in placements.enumerated() where !placement.pose.isIdentity {
+            let pose = placement.pose
+            for i in placement.wallRange { walls[i] = pose.wall(walls[i]) }
+            for i in placement.openingRange { openings[i] = pose.wall(openings[i]) }
+            for i in furniture.indices where furniture[i].roomIndex == index {
+                furniture[i].outline = furniture[i].outline.map(pose.wall)
+            }
+            for i in meshes.indices where meshes[i].roomIndex == index {
+                meshes[i] = meshes[i].transformed(to: (pose.x, 0, pose.z), angle: pose.angle)
+            }
+        }
+    }
+}
+
 struct SurveyDraft: Identifiable {
     let id = UUID()
     let walls: [SurveyWall]
@@ -608,6 +845,7 @@ struct SurveyDraft: Identifiable {
     var videos: [SurveyClip] = []
     var recoveredOpeningCount: Int? = nil
     var temporaryVideoFolder: URL?
+    var mergedRoomPlacementVerified: Bool? = nil
 }
 
 struct SurveyFloorTexture: Codable {
@@ -1186,6 +1424,22 @@ struct SurveyRecord: Codable, Identifiable {
     var sectionHeight: Double?
     var showFullHeight: Bool?
     var dimensionOffsets: [String: Double]?
+    var mergedRoomPlacementVerified: Bool? = nil
+
+    func restoringMergedRoomPositions() -> SurveyRecord {
+        guard mergedRoomPlacementVerified != true, method == "roomplan-lidar-house",
+              let merged, let rooms,
+              let positions = SurveyRoomPlacement.recover(walls: walls, openings: openings, rooms: rooms, reference: merged)
+        else { return self }
+        var result = self
+        var objects = furniture ?? [], roomMeshes = meshes ?? []
+        SurveyRoomPlacement.apply(positions, walls: &result.walls, openings: &result.openings,
+                                  furniture: &objects, meshes: &roomMeshes)
+        if furniture != nil { result.furniture = objects }
+        if meshes != nil { result.meshes = roomMeshes }
+        result.mergedRoomPlacementVerified = true
+        return result
+    }
 
     func wallDepth(_ index: Int) -> Double {
         if let value = wallThicknesses?[index], (0.02...2).contains(value) { return value }
@@ -1380,9 +1634,20 @@ struct SurveyRecord: Codable, Identifiable {
     func drawing(room index: Int?, excluding: Set<UUID>) throws -> SurveyDrawing {
         let visible = (furniture ?? []).filter { !excluding.contains($0.id) }
         guard let index else {
-            return SurveyDrawing(name: name, geometry: merged ?? SurveyGeometry(walls: walls, openings: openings),
+            let symbols = specifiedOpenings ?? []
+            if let merged {
+                let depths = merged.walls.map { guide in
+                    walls.firstIndex { $0.openingInterval(guide) != nil || guide.openingInterval($0) != nil }
+                        .map(wallDepth) ?? 0.15
+                }
+                return SurveyDrawing(name: name, geometry: merged, labels: (rooms ?? []).compactMap(label),
+                    furniture: visible, symbols: mergedRoomPlacementVerified == true
+                        ? SurveyOpening.symbols(symbols, in: walls, projectedOn: merged.walls) : [],
+                    wallFaces: SurveyWallFace.build(walls: merged.walls, depths: depths))
+            }
+            return SurveyDrawing(name: name, geometry: SurveyGeometry(walls: walls, openings: openings),
                                  labels: (rooms ?? []).compactMap(label), furniture: visible,
-                                 symbols: (specifiedOpenings ?? []).compactMap { $0.symbol(in: walls) }, wallFaces: wallFaces)
+                                 symbols: symbols.compactMap { $0.symbol(in: walls) }, wallFaces: wallFaces)
         }
         guard let rooms, rooms.indices.contains(index) else { throw SurveyError(message: "Locale non disponibile.") }
         let room = rooms[index]
@@ -1585,16 +1850,12 @@ struct SurveyDrawing {
     var wallFaces: [SurveyWallFace] = []
 
     func wallSegments(cuts: [SurveyWall]) -> [SurveyWall] {
-        let inner = geometry.walls.flatMap { $0.cut(at: cuts) }
-        let skins = wallFaces.flatMap { face in
-            face.interior.cut(at: cuts).flatMap { piece -> [SurveyWall] in
-                let c = face.corners(of: piece)
-                return [(1, 2), (2, 3), (3, 0)].map { a, b in
-                    SurveyWall(x1: c[a].x, z1: c[a].z, x2: c[b].x, z2: c[b].z)
-                }
+        if wallFaces.count == geometry.walls.count {
+            return wallFaces.flatMap { face in
+                face.interior.cut(at: cuts).flatMap(face.outline)
             }
         }
-        return inner + skins
+        return geometry.walls.flatMap { $0.cut(at: cuts) }
     }
 
     func exportDXF() throws -> URL {
@@ -2284,10 +2545,9 @@ struct SurveyOpeningDetection {
     let floorOffset: Double?
     let category: Category
 
-    func placed(in walls: [SurveyWall]) -> SurveyOpening? {
+    func placed(in walls: [SurveyWall], tolerance: Double = 0.14) -> SurveyOpening? {
         let length = span.length
         guard length.isFinite, length >= 0.25, height.isFinite, (0.2...5).contains(height) else { return nil }
-        let threshold = 0.14
         let vx = (span.x2 - span.x1) / length
         let vz = (span.z2 - span.z1) / length
         var best: (index: Int, score: Double, start: Double, end: Double)?
@@ -2298,7 +2558,7 @@ struct SurveyOpeningDetection {
             let ax = span.x1 - wall.x1, az = span.z1 - wall.z1
             let bx = span.x2 - wall.x1, bz = span.z2 - wall.z1
             let distance = max(abs(ax * uz - az * ux), abs(bx * uz - bz * ux))
-            guard distance <= threshold else { continue }
+            guard distance <= tolerance else { continue }
             let a = ax * ux + az * uz, b = bx * ux + bz * uz
             let start = max(0, min(a, b)), end = min(wall.length, max(a, b))
             let coverage = (end - start) / length
@@ -2328,5 +2588,32 @@ struct SurveyOpeningDetection {
         let a = ax * ux + az * uz, b = bx * ux + bz * uz
         let overlap = min(length, max(a, b)) - max(0, min(a, b))
         return overlap >= max(length, rhs.length) * 0.73
+    }
+}
+
+extension SurveyOpening {
+    static func symbols(_ entries: [Self], in localWalls: [SurveyWall],
+                        projectedOn reference: [SurveyWall]) -> [SurveyOpeningSymbol] {
+        var result: [SurveyOpeningSymbol] = []
+        for entry in entries {
+            guard let cut = entry.symbol(in: localWalls)?.cut,
+                  let fitted = SurveyOpeningDetection(span: cut, height: entry.height, floorOffset: entry.sill,
+                    category: entry.kind.glazed ? .window : .door).placed(in: reference, tolerance: 0.24)
+            else { continue }
+            var projected = entry
+            projected.wallIndex = fitted.wallIndex
+            projected.offset = fitted.offset
+            projected.width = fitted.width
+            let wall = reference[fitted.wallIndex]
+            if (cut.x2 - cut.x1) * (wall.x2 - wall.x1) + (cut.z2 - cut.z1) * (wall.z2 - wall.z1) < 0 {
+                projected.reverseHinge.toggle()
+                projected.reverseSwing.toggle()
+            }
+            if let symbol = projected.symbol(in: reference),
+               !result.contains(where: { SurveyOpeningDetection.sameAperture($0.cut, symbol.cut) }) {
+                result.append(symbol)
+            }
+        }
+        return result
     }
 }

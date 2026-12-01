@@ -422,6 +422,13 @@ private struct SurveyReview: View {
     private var factor: Double { calibration?.factor ?? 1 }
     private var laserInput: String { measured.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var drawing: SurveyGeometry { draft.merged ?? SurveyGeometry(walls: draft.walls, openings: draft.openings) }
+    private var displayedSymbols: [SurveyOpeningSymbol] {
+        if !showReference, let merged = draft.merged {
+            guard draft.mergedRoomPlacementVerified == true else { return [] }
+            return SurveyOpening.symbols(draft.specifiedOpenings, in: draft.walls, projectedOn: merged.walls)
+        }
+        return draft.specifiedOpenings.compactMap { $0.symbol(in: draft.walls) }
+    }
     private var visibleFurniture: [SurveyFurniture] {
         draft.furniture.filter { !excluded.contains($0.id) }.map { $0.transformed(scale: factor) }
     }
@@ -431,12 +438,12 @@ private struct SurveyReview: View {
             Form {
                 SurveyFurnitureControls(furniture: draft.furniture, excluded: $excluded)
                 SurveyCanvas(walls: (showReference ? draft.walls : drawing.walls).map { $0.transformed(scale: factor) },
-                             openings: drawing.openings.map { $0.transformed(scale: factor) },
+                             openings: (showReference ? draft.openings : drawing.openings).map { $0.transformed(scale: factor) },
                              furniture: visibleFurniture,
                              reference: showReference ? index : nil,
                              wallPicked: showReference ? { index = $0 } : nil,
-                             openingSymbols: draft.specifiedOpenings.compactMap { $0.symbol(in: draft.walls) }
-                                .flatMap(\.geometry).map { $0.transformed(scale: factor) }).frame(height: 250)
+                             openingSymbols: displayedSymbols.flatMap(\.geometry)
+                                .map { $0.transformed(scale: factor) }).frame(height: 250)
                 if let area = draft.area {
                     Text("Superficie stimata \((area * factor * factor).formatted(.number.precision(.fractionLength(2)))) m²")
                 } else {
@@ -521,7 +528,8 @@ private struct SurveyReview: View {
                 specifiedOpenings: draft.specifiedOpenings.map { $0.scaled(factor) }, isDraft: asDraft,
                 measuredWallHeights: draft.measuredWallHeights?.mapValues { $0 * factor },
                 meshes: draft.meshes?.map { $0.transformed(scale: factor) },
-                floorTextures: draft.floorTextures?.mapValues { .init(image: $0.image, tileMeters: $0.tileMeters * factor) }))
+                floorTextures: draft.floorTextures?.mapValues { .init(image: $0.image, tileMeters: $0.tileMeters * factor) },
+                mergedRoomPlacementVerified: draft.mergedRoomPlacementVerified))
         } catch { self.error = error.localizedDescription }
     }
 
@@ -811,6 +819,7 @@ struct SurveyCanvas: View {
                     }
                     context.stroke(details, with: .color(selected ? rekitBlue : Color(white: 0.5)), lineWidth: 0.65)
                 }
+                var wallOutline = Path()
                 for (index, edge) in walls.enumerated() {
                     for wall in edge.cut(at: openings) {
                         var path = Path()
@@ -819,9 +828,13 @@ struct SurveyCanvas: View {
                         for corner in corners.dropFirst() { path.addLine(to: point(corner.x, corner.z)) }
                         path.closeSubpath()
                         context.fill(path, with: .color(Color(white: 0.81)))
-                        context.stroke(path, with: .color(.black), lineWidth: 1)
+                        for border in wallFaces[index].outline(of: wall) {
+                            wallOutline.move(to: point(border.x1, border.z1))
+                            wallOutline.addLine(to: point(border.x2, border.z2))
+                        }
                     }
                 }
+                context.stroke(wallOutline, with: .color(.black), lineWidth: 1)
                 for opening in openings {
                     var path = Path()
                     path.move(to: point(opening.x1, opening.z1))
@@ -3079,6 +3092,13 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                 objects.append(placed)
             }
         }
+        let reference = merged?.transformed(originX: origin.x1, originZ: origin.z1)
+        let positions = reference.flatMap {
+            SurveyRoomPlacement.recover(walls: walls, openings: openings, rooms: rooms, reference: $0)
+        }
+        if let positions {
+            SurveyRoomPlacement.apply(positions, walls: &walls, openings: &openings, furniture: &objects, meshes: &meshes)
+        }
         let area = rooms.allSatisfy { $0.areaM2 != nil } ? rooms.reduce(0.0) { $0 + ($1.areaM2 ?? 0) } : nil
         let clips = scanned.compactMap { item -> SurveyClip? in
             guard let file = item.video else { return nil }
@@ -3086,9 +3106,11 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         }
         return SurveyDraft(walls: walls, openings: openings, area: area,
             method: lidar == nil ? "arkit-house" : "roomplan-lidar-house", rooms: rooms, furniture: objects,
-            merged: merged?.transformed(originX: origin.x1, originZ: origin.z1),
+            merged: reference,
             specifiedOpenings: typed, measuredWallHeights: wallHeights, meshes: meshes.isEmpty ? nil : meshes,
-            floorTextures: floorTextures.isEmpty ? nil : floorTextures, videos: clips, temporaryVideoFolder: clips.isEmpty ? nil : recordingFolder)
+            floorTextures: floorTextures.isEmpty ? nil : floorTextures, videos: clips,
+            temporaryVideoFolder: clips.isEmpty ? nil : recordingFolder,
+            mergedRoomPlacementVerified: positions == nil ? nil : true)
     }
 
     private func finish(_ result: Result<SurveyDraft, Error>) {

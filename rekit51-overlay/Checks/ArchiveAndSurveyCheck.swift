@@ -133,6 +133,49 @@ import Foundation
         precondition(abs(outerEnd.x - 3) > 0.21 && abs(outerEnd.z) > 0.10)
         precondition(SurveyWall.cornerJoin(trimWall, keepA: .init(x: 1, z: 0),
                                           trimWall, keepB: .init(x: 3, z: 0)) == nil)
+        let angledWall = SurveyWall(x1: 2, z1: 1, x2: 0, z2: 3)
+        let angled = SurveyWall.cornerJoin(trimWall, keepA: .init(x: 1, z: 0),
+                                            angledWall, keepB: .init(x: 1, z: 2))!
+        let angledFaces = SurveyWallFace.build(walls: [angled.0, angled.1], depths: [0.11, 0.22])
+        precondition(angledFaces[0].closesEnd && angledFaces[1].closesStart)
+        precondition(angledFaces[0].jointEnd!.distance(to: angledFaces[1].jointStart!) < 0.0001)
+        precondition(angledFaces[0].outline(of: angled.0).count == 3)
+        precondition(angledFaces[1].outline(of: angled.1).count == 3)
+        let openingCut = SurveyWall(x1: 1, z1: 0, x2: 2, z2: 0)
+        precondition(angled.0.cut(at: [openingCut]).map { angledFaces[0].outline(of: $0).count } == [4, 3])
+
+        func footprint(x: Double, z: Double, width: Double, depth: Double) -> [SurveyWall] {
+            [.init(x1: x, z1: z, x2: x + width, z2: z),
+             .init(x1: x + width, z1: z, x2: x + width, z2: z + depth),
+             .init(x1: x + width, z1: z + depth, x2: x, z2: z + depth),
+             .init(x1: x, z1: z + depth, x2: x, z2: z)]
+        }
+        let firstRoom = footprint(x: 0, z: 0, width: 4, depth: 3)
+        let shortRoom = footprint(x: 4, z: 0.4, width: 2.2, depth: 2.6)
+        let doorway = SurveyWall(x1: 4, z1: 1.15, x2: 4, z2: 2)
+        let displaced = SurveyRoomPlacement.Pose(angle: 0.06, x: -3.4, z: 0.5)
+        let spaces: [SurveySpace] = [
+            .init(name: "Locale 1", wallStart: 0, wallCount: 4, method: "test", areaM2: 12, openingStart: 0, openingCount: 1),
+            .init(name: "Locale 2", wallStart: 4, wallCount: 4, method: "test", areaM2: 5.72, openingStart: 1, openingCount: 1)
+        ]
+        var displacedWalls = firstRoom + shortRoom.map(displaced.wall)
+        var displacedOpenings = [doorway, displaced.wall(doorway)]
+        var recoveredFurniture: [SurveyFurniture] = []
+        var recoveredMeshes: [SurveyMesh] = []
+        let preview = SurveyGeometry(walls: firstRoom + shortRoom, openings: [doorway])
+        let positions = SurveyRoomPlacement.recover(walls: displacedWalls, openings: displacedOpenings,
+                                                   rooms: spaces, reference: preview)!
+        SurveyRoomPlacement.apply(positions, walls: &displacedWalls, openings: &displacedOpenings,
+                                  furniture: &recoveredFurniture, meshes: &recoveredMeshes)
+        precondition(zip(Array(displacedWalls.suffix(4)), shortRoom).allSatisfy { actual, expected in
+            abs(actual.length - expected.length) < 0.0001
+                && hypot(actual.x1 - expected.x1, actual.z1 - expected.z1) < 0.01
+        })
+        precondition(SurveyOpeningDetection.sameAperture(displacedOpenings[0], displacedOpenings[1]))
+        let window = SurveyOpening(wallIndex: 0, kind: .window, offset: 1, width: 1, height: 1, sill: 0.9)
+        let windowHost = firstRoom[0].transformed(originZ: -0.10)
+        let projected = SurveyOpening.symbols([window, window], in: [windowHost], projectedOn: firstRoom)
+        precondition(projected.count == 1 && projected[0].cut.z1 == 0 && projected[0].cut.z2 == 0)
 
         let replacedPerimeter = [
             SurveyWall(x1: 0, z1: 0, x2: 4, z2: 0),
