@@ -16,6 +16,9 @@ struct SurveyPlanEditor: View {
     @State private var dragMode: DragMode = .dimensions
     @State private var objectEditor: SurveyFurniture?
     @State private var selectedObjects: Set<UUID> = []
+    @State private var confirmFurnitureDeletion = false
+    @State private var drawingWall = false
+    @State private var newWallStart: SurveyPoint?
     @State private var multiSelect = false
     @State private var previewModel: URL?
     @State private var replaceFurniture = false
@@ -142,6 +145,14 @@ struct SurveyPlanEditor: View {
                 if let entry = activeOpening {
                     temporaryOffsets(entry)
                 }
+                if drawingWall {
+                    HStack {
+                        Text(newWallStart == nil ? "Tocca lo spigolo di partenza." : "Tocca lo spigolo di arrivo.")
+                            .font(.subheadline)
+                        Spacer()
+                        Button("Annulla", action: cancelWallDrawing)
+                    }.padding(.horizontal, 10).padding(.vertical, 4)
+                }
                 planCanvas
                 if dragMode == .furniture || !selectedFurniture.isEmpty { furnitureActions }
                 if dragMode == .rooms {
@@ -178,6 +189,9 @@ struct SurveyPlanEditor: View {
                             Image(systemName: "viewfinder").accessibilityLabel("Inquadra pianta")
                         }.buttonStyle(.bordered)
                         Menu {
+                            Button(action: beginWallDrawing) {
+                                Label("Disegna parete", systemImage: "line.diagonal")
+                            }.accessibilityIdentifier("surveyDrawWall")
                             Button(action: startOpening) {
                                 Label("Porta, finestra o portafinestra", systemImage: "door.left.hand.open")
                             }
@@ -245,6 +259,7 @@ struct SurveyPlanEditor: View {
                 }
             }
             .onChange(of: dragMode) { _ in
+                cancelWallDrawing()
                 activeOpeningID = nil
                 activeWall = nil
                 activeRoom = nil
@@ -262,6 +277,12 @@ struct SurveyPlanEditor: View {
                             ToolbarItem(placement: .confirmationAction) { Button("Applica", action: applyDiagonal) }
                         }
                 }.presentationDetents([.medium, .large])
+            }
+            .confirmationDialog("Eliminare gli arredi selezionati?", isPresented: $confirmFurnitureDeletion,
+                                titleVisibility: .visible) {
+                Button(selectedFurniture.count == 1 ? "Elimina mobile" : "Elimina arredi", role: .destructive) {
+                    deleteObjects(Set(selectedFurniture.map(\.id)))
+                }
             }
             .sheet(isPresented: $showRoomAlignment) { roomAlignmentForm }
             .confirmationDialog("Eliminare questa apertura?", isPresented: Binding(
@@ -424,9 +445,12 @@ struct SurveyPlanEditor: View {
                      wallQuotes: wallQuotes, wallQuotePicked: openWallQuote,
                      openingWidthPicked: { if dragMode != .pan { opening = $0 } },
                      dimensionOffsets: record.dimensionOffsets ?? [:],
-                     dimensionMoved: dragMode == .dimensions ? moveDimension : nil,
+                     dimensionMoved: dragMode == .dimensions && !drawingWall ? moveDimension : nil,
                      rotationCenter: roomRotationCenter,
-                     roomRotated: rotateActiveRoom)
+                     roomRotated: rotateActiveRoom,
+                     wallSnapPoints: drawingWall ? wallSnapPoints : nil,
+                     wallSketchStart: newWallStart,
+                     wallSketchPicked: pickWallSketchPoint)
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .accessibilityElement(children: .contain).accessibilityIdentifier("surveyEditorCanvas")
     }
@@ -439,7 +463,7 @@ struct SurveyPlanEditor: View {
     }
 
     private var wallQuotes: [SurveyWallQuote] {
-        guard dragMode != .pan else { return [] }
+        guard dragMode != .pan, !drawingWall else { return [] }
         if dragMode == .rooms {
             guard let center = roomRotationCenter, let moving = activeRange,
                   let fixed = wallRange(for: adjacentRoom) else { return [] }
@@ -551,7 +575,7 @@ struct SurveyPlanEditor: View {
     }
 
     private func canDrag(_ target: SurveyCanvas.Target) -> Bool {
-        guard dragMode != .pan else { return false }
+        guard dragMode != .pan, !drawingWall else { return false }
         switch target {
         case .wall(let index): return dragMode == .walls || (dragMode != .rooms && activeWall == index)
         case .opening(let entry): return dragMode == .openings || (dragMode != .rooms && activeOpeningID == entry.id)
@@ -602,6 +626,9 @@ struct SurveyPlanEditor: View {
                         Image(systemName: "cube").accessibilityLabel("Anteprima modello 3D")
                     }
                 }
+                Button(role: .destructive) { confirmFurnitureDeletion = true } label: {
+                    Image(systemName: "trash").accessibilityLabel("Elimina arredi selezionati")
+                }.accessibilityIdentifier("surveyDeleteSelectedFurniture")
                 Menu {
                     if let item = selectedFurniture.first, selectedFurniture.count == 1 {
                         Button("Modifica misure e posizione") { objectEditor = item }
@@ -811,7 +838,14 @@ struct SurveyPlanEditor: View {
                     Button("Aggiungi oggetto") { pendingObject = newObject(nil); showTools = false }
                         .accessibilityIdentifier("addSurveyObject")
                     ForEach(record.furniture ?? []) { item in
-                        Button(item.name) { pendingObject = item; showTools = false }
+                        Button { pendingObject = item; showTools = false } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(item.name, systemImage: selectedObjects.contains(item.id) ? "checkmark.circle.fill" : "shippingbox")
+                                Text(furnitureLocation(item)).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }
+                        .listRowBackground(selectedObjects.contains(item.id) ? Color.accentColor.opacity(0.18) : Color.clear)
+                        .accessibilityAddTraits(selectedObjects.contains(item.id) ? .isSelected : [])
                                                             .swipeActions {
                                 Button("Elimina", role: .destructive) { deleteObject(item.id) }
                             }
@@ -840,11 +874,98 @@ struct SurveyPlanEditor: View {
         return object
     }
 
-    private func deleteObject(_ id: UUID) {
-        update(clearMerged: false) {
-            $0.furniture?.removeAll { $0.id == id }
-            $0.excludedFurniture?.remove(id)
+    private func furnitureLocation(_ item: SurveyFurniture) -> String {
+        let rooms = record.rooms ?? []
+        let polygons = roomPolygons
+        let actualRoom = rooms.indices.first { index in
+            index != item.roomIndex && polygons[index].map { SurveyOutline.contains(item.center, in: $0) } == true
         }
+        let storedRoom = rooms.indices.contains(item.roomIndex) ? item.roomIndex : nil
+        let inStoredRoom = storedRoom.flatMap { polygons[$0] }.map { SurveyOutline.contains(item.center, in: $0) } ?? false
+        let index = inStoredRoom ? storedRoom : (actualRoom ?? storedRoom)
+        let name = index.map { rooms[$0].name } ?? "Locale non assegnato"
+        let roomWalls = wallRange(for: index)
+        let sections = record.wallSections
+        let unassigned = record.walls.indices.filter { wall in
+            !sections.contains { $0.contains(wall) }
+        }
+        let candidates = roomWalls.map { Array($0) + unassigned } ?? Array(record.walls.indices)
+        let edges = item.footprint
+        func gap(_ point: SurveyPoint, to edge: SurveyWall) -> Double {
+            let dx = edge.x2 - edge.x1, dz = edge.z2 - edge.z1
+            let lengthSquared = dx * dx + dz * dz
+            guard lengthSquared > 0 else { return hypot(point.x - edge.x1, point.z - edge.z1) }
+            let t = min(1, max(0, ((point.x - edge.x1) * dx + (point.z - edge.z1) * dz) / lengthSquared))
+            return hypot(point.x - edge.x1 - t * dx, point.z - edge.z1 - t * dz)
+        }
+        let nearest = candidates.compactMap { index -> (Int, Double)? in
+            let wall = record.walls[index]
+            guard wall.length >= 0.09 else { return nil }
+            let distance = edges.map { edge -> Double in
+                if SurveySketch.crosses(edge, wall) { return 0 }
+                return min(
+                    gap(.init(x: edge.x1, z: edge.z1), to: wall),
+                    gap(.init(x: edge.x2, z: edge.z2), to: wall),
+                    gap(.init(x: wall.x1, z: wall.z1), to: edge),
+                    gap(.init(x: wall.x2, z: wall.z2), to: edge)
+                )
+            }.min() ?? gap(item.center, to: wall)
+            return (index, distance)
+        }.min { $0.1 < $1.1 }
+        guard let (wall, distance) = nearest else { return name }
+        let position = distance <= 0.05 ? "Appoggiato a parete \(wall + 1)"
+            : "Parete \(wall + 1) a \(SurveyCanvas.measure(distance))"
+        return name + " · " + position
+    }
+
+    private func deleteObject(_ id: UUID) {
+        deleteObjects([id])
+    }
+
+    private func deleteObjects(_ ids: Set<UUID>) {
+        guard !ids.isEmpty else { return }
+        update(clearMerged: false) {
+            $0.furniture?.removeAll { ids.contains($0.id) }
+            $0.excludedFurniture?.subtract(ids)
+        }
+        selectedObjects.subtract(ids)
+    }
+
+    private var wallSnapPoints: [SurveyPoint] {
+        record.wallFaces.flatMap { $0.corners(of: $0.interior) }.reduce(into: []) { points, point in
+            if !points.contains(where: { $0.distance(to: point) < 0.001 }) { points.append(point) }
+        }
+    }
+
+    private func beginWallDrawing() {
+        activeWall = nil
+        activeRoom = nil
+        activeOpeningID = nil
+        selectedObjects.removeAll()
+        inlineMeasure = false
+        measureFocused = false
+        newWallStart = nil
+        drawingWall = true
+    }
+
+    private func cancelWallDrawing() {
+        drawingWall = false
+        newWallStart = nil
+    }
+
+    private func pickWallSketchPoint(_ point: SurveyPoint) {
+        guard drawingWall else { return }
+        guard let start = newWallStart else { newWallStart = point; return }
+        let wall = SurveyWall(x1: start.x, z1: start.z, x2: point.x, z2: point.z)
+        guard wall.length >= 0.09 else { error = "Scegli un altro spigolo, ad almeno 9 cm dal primo."; return }
+        guard !record.walls.contains(where: { sameCut($0, wall) }) else {
+            error = "Esiste già una parete tra questi spigoli."
+            return
+        }
+        let index = record.walls.count
+        update { $0.walls.append(wall) }
+        cancelWallDrawing()
+        pickWall(index)
     }
 
     private func dragElement(_ target: SurveyCanvas.Target, offset: SurveyPoint) {

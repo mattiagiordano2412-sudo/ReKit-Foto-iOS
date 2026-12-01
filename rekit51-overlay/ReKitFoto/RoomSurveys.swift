@@ -587,6 +587,9 @@ struct SurveyCanvas: View {
     var dimensionMoved: ((String, Double) -> Void)?
     var rotationCenter: SurveyPoint?
     var roomRotated: ((Double) -> Void)?
+    var wallSnapPoints: [SurveyPoint]?
+    var wallSketchStart: SurveyPoint?
+    var wallSketchPicked: ((SurveyPoint) -> Void)?
     @GestureState private var roomRotation = 0.0
     @State private var dimensionDrag: (key: String, direction: CGVector)?
     @State private var drag: CGSize = .zero
@@ -797,6 +800,21 @@ struct SurveyCanvas: View {
                 }
             }
             .overlay {
+                if let projection = fit(proxy.size), let points = wallSnapPoints {
+                    Canvas { context, _ in
+                        for point in points {
+                            let center = projection.point(point.x, point.z)
+                            let selected = point == wallSketchStart
+                            let radius: CGFloat = selected ? 6 : 3.5
+                            let shape = Path(ellipseIn: CGRect(x: center.x - radius, y: center.y - radius,
+                                                               width: radius * 2, height: radius * 2))
+                            context.fill(shape, with: .color(selected ? .orange : .white))
+                            context.stroke(shape, with: .color(selected ? .orange : rekitBlue), lineWidth: 1.5)
+                        }
+                    }.allowsHitTesting(false)
+                }
+            }
+            .overlay {
                 if let projection = fit(proxy.size), let center = rotationCenter,
                    let selectedRoom, let polygon = roomPolygons[selectedRoom] {
                     roomRotationHandle(center: center, polygon: polygon, projection: projection, size: proxy.size)
@@ -869,6 +887,14 @@ struct SurveyCanvas: View {
 
     private func pick(at location: CGPoint, size: CGSize) {
         guard let projection = fit(size) else { return }
+        if let candidates = wallSnapPoints {
+            let nearest = candidates.map { point -> (SurveyPoint, CGFloat) in
+                let screen = projection.point(point.x, point.z)
+                return (point, hypot(screen.x - location.x, screen.y - location.y))
+            }.min { $0.1 < $1.1 }
+            if let nearest, nearest.1 <= 18 { wallSketchPicked?(nearest.0) }
+            return
+        }
         if let entry = activeOpening, showDimensions {
             for (index, line) in openingDimensions(entry, projection: projection).enumerated() {
                 let center = CGPoint(x: (line.a.x + line.b.x) / 2 + line.offset.dx,
