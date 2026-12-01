@@ -62,6 +62,7 @@ struct SurveyPlanEditor: View {
     @State private var inlineMeasure = false
     @FocusState private var measureFocused: Bool
     @State private var showTools = false
+    @State private var expandedToolSections: Set<String> = []
     @State private var pendingOpening: SurveyOpening?
     @State private var pendingObject: SurveyFurniture?
     @State private var showWallRescan = false
@@ -786,6 +787,27 @@ struct SurveyPlanEditor: View {
         } catch { self.error = error.localizedDescription }
     }
 
+    private func toolSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        let expanded = expandedToolSections.contains(title)
+        return Section {
+            if expanded { content() }
+        } header: {
+            Button {
+                if expanded { expandedToolSections.remove(title) }
+                else { expandedToolSections.insert(title) }
+            } label: {
+                HStack {
+                    Text(title)
+                    Spacer()
+                    Image(systemName: expanded ? "minus.circle" : "plus.circle")
+                        .imageScale(.large)
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Espanso" : "Chiuso")
+        }
+    }
+
     private var toolsForm: some View {
         Form {
             if dragMode == .rooms, let rooms = record.rooms, !rooms.isEmpty {
@@ -801,7 +823,7 @@ struct SurveyPlanEditor: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             if !record.walls.isEmpty {
-                Section("Quote DISTO") {
+                toolSection("Quote DISTO") {
                     Picker("Parete", selection: $selected) {
                         ForEach(record.walls.indices, id: \.self) { index in
                             Text("Parete \(index + 1) · \(record.walls[index].length.formatted(.number.precision(.fractionLength(2)))) m").tag(index)
@@ -811,19 +833,19 @@ struct SurveyPlanEditor: View {
                                        identifier: "surveyWallLength")
                     Button("Applica alla parete", action: applyLength).accessibilityIdentifier("surveyApplyWallLength").disabled(measure.isEmpty)
                 }
-                Section("Spostamento parete") {
+                toolSection("Spostamento parete") {
                     DistoDistanceField(title: "Spostamento perpendicolare (m)", text: $wallOffset, connection: disto, signed: true)
                         .accessibilityIdentifier("surveyWallOffset")
                     Button("Sposta parete con aperture", action: moveWall).disabled(wallOffset.isEmpty)
                 }
-                Section("Angoli e spigoli") {
+                toolSection("Angoli e spigoli") {
                     TextField("Ruota la parete attorno all’inizio (°)", text: $endRotation).keyboardType(.numbersAndPunctuation)
                     Button("Applica angolo", action: applyAngle).disabled(endRotation.isEmpty)
                     DistoDistanceField(title: "Sposta lo spigolo finale su X (m)", text: $cornerX, connection: disto, signed: true)
                     DistoDistanceField(title: "Sposta lo spigolo finale su Y (m)", text: $cornerZ, connection: disto, signed: true)
                     Button("Sposta spigolo", action: moveCorner).disabled(cornerX.isEmpty && cornerZ.isEmpty)
                 }
-                Section("Porte e finestre") {
+                toolSection("Porte e finestre") {
                     Button("Aggiungi apertura sulla parete \(selected + 1)") {
                         pendingOpening = newOpening
                         showTools = false
@@ -834,7 +856,7 @@ struct SurveyPlanEditor: View {
                         }
                     }.onDelete(perform: deleteOpenings)
                 }
-                Section("Arredi, sanitari ed elettrodomestici") {
+                toolSection("Arredi, sanitari ed elettrodomestici") {
                     Button("Aggiungi oggetto") { pendingObject = newObject(nil); showTools = false }
                         .accessibilityIdentifier("addSurveyObject")
                     ForEach(record.furniture ?? []) { item in
@@ -851,7 +873,7 @@ struct SurveyPlanEditor: View {
                             }
                     }
                 }
-                roomsSection
+                toolSection("Locali e RAI") { roomToolFields }
             }
             if !error.isEmpty { Text(error).foregroundStyle(.red) }
         }
@@ -1149,40 +1171,42 @@ struct SurveyPlanEditor: View {
     }
 
     private var roomsSection: some View {
-        Section("Locali e RAI") {
-            if let rooms = record.rooms, !rooms.isEmpty {
-                Picker("Locale", selection: $roomIndex) {
-                    ForEach(rooms.indices, id: \.self) { index in Text(rooms[index].name).tag(index) }
-                }
-                if rooms.indices.contains(roomIndex) {
-                    rai(rooms[roomIndex])
-                    Label("Altezza e spessore per l’anteprima 3D", systemImage: "cube")
-                    DistoDistanceField(title: "Altezza (m)", text: $height, connection: disto)
-                    DistoDistanceField(title: "Spessore muri (m)", text: $wallThickness, connection: disto)
-                    Button("Applica al locale", action: updateRoomDimensions)
-                        .disabled(height.isEmpty && wallThickness.isEmpty)
-                    Picker("Rapporto minimo RAI", selection: Binding(
-                        get: { record.rooms?[roomIndex].raiTarget ?? 8 },
-                        set: { value in
-                            guard record.rooms?[roomIndex].raiTarget != value else { return }
-                            update(clearMerged: false) { $0.rooms?[roomIndex].raiTarget = value }
-                        })) {
-                        Text("1 / 8").tag(8)
-                        Text("1 / 10").tag(10)
-                    }.pickerStyle(.segmented)
-                }
-                DisclosureGroup("Sposta, ruota o unisci locali", isExpanded: $showMove) {
-                    DistoDistanceField(title: "Sposta X (m)", text: $offsetX, connection: disto, signed: true)
-                    DistoDistanceField(title: "Sposta Y (m)", text: $offsetZ, connection: disto, signed: true)
-                    TextField("Rotazione (°)", text: $rotation).keyboardType(.numbersAndPunctuation)
-                    Button("Applica spostamento e rotazione", action: moveRoom)
-                    if rooms.count > 1 {
-                        Picker("Parete di destinazione", selection: $anchor) {
-                            ForEach(record.walls.indices, id: \.self) { Text("Parete \($0 + 1)").tag($0) }
-                        }
-                        DistoDistanceField(title: "Spessore tra i locali (m)", text: $thickness, connection: disto)
-                        Button("Unisci alla parete di destinazione", action: joinRooms)
+        Section("Locali e RAI") { roomToolFields }
+    }
+
+    @ViewBuilder private var roomToolFields: some View {
+        if let rooms = record.rooms, !rooms.isEmpty {
+            Picker("Locale", selection: $roomIndex) {
+                ForEach(rooms.indices, id: \.self) { index in Text(rooms[index].name).tag(index) }
+            }
+            if rooms.indices.contains(roomIndex) {
+                rai(rooms[roomIndex])
+                Label("Altezza e spessore per l’anteprima 3D", systemImage: "cube")
+                DistoDistanceField(title: "Altezza (m)", text: $height, connection: disto)
+                DistoDistanceField(title: "Spessore muri (m)", text: $wallThickness, connection: disto)
+                Button("Applica al locale", action: updateRoomDimensions)
+                    .disabled(height.isEmpty && wallThickness.isEmpty)
+                Picker("Rapporto minimo RAI", selection: Binding(
+                    get: { record.rooms?[roomIndex].raiTarget ?? 8 },
+                    set: { value in
+                        guard record.rooms?[roomIndex].raiTarget != value else { return }
+                        update(clearMerged: false) { $0.rooms?[roomIndex].raiTarget = value }
+                    })) {
+                    Text("1 / 8").tag(8)
+                    Text("1 / 10").tag(10)
+                }.pickerStyle(.segmented)
+            }
+            DisclosureGroup("Sposta, ruota o unisci locali", isExpanded: $showMove) {
+                DistoDistanceField(title: "Sposta X (m)", text: $offsetX, connection: disto, signed: true)
+                DistoDistanceField(title: "Sposta Y (m)", text: $offsetZ, connection: disto, signed: true)
+                TextField("Rotazione (°)", text: $rotation).keyboardType(.numbersAndPunctuation)
+                Button("Applica spostamento e rotazione", action: moveRoom)
+                if rooms.count > 1 {
+                    Picker("Parete di destinazione", selection: $anchor) {
+                        ForEach(record.walls.indices, id: \.self) { Text("Parete \($0 + 1)").tag($0) }
                     }
+                    DistoDistanceField(title: "Spessore tra i locali (m)", text: $thickness, connection: disto)
+                    Button("Unisci alla parete di destinazione", action: joinRooms)
                 }
             }
         }
