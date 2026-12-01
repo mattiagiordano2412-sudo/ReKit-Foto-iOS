@@ -65,6 +65,10 @@ struct RoomSurveysView: View {
                         capture = .sample
                     }.accessibilityIdentifier("surveyScanFixture")
                 }
+                if ProcessInfo.processInfo.environment["REKIT_UI_FIXTURE"] == "saved-lidar" {
+                    Button("Salva rilievo LiDAR campione", action: saveSimulatedLegacySurvey)
+                        .accessibilityIdentifier("saveLegacyLidarFixture")
+                }
                 #endif
                 Toggle("Registra anche il video", isOn: $recordVideos).accessibilityIdentifier("surveyVideo")
                 Toggle("Grandangolo 0,5×", isOn: $useUltraWide)
@@ -254,6 +258,37 @@ struct RoomSurveysView: View {
     }
 
     #if DEBUG && targetEnvironment(simulator)
+    private func saveSimulatedLegacySurvey() {
+        func footprint(x: Double, z: Double, width: Double, depth: Double) -> [SurveyWall] {
+            let points = SurveySketch.rectangle(width: width, depth: depth)
+            return points.indices.map { index in
+                let a = points[index], b = points[(index + 1) % points.count]
+                return SurveyWall(x1: a.x + x, z1: a.z + z, x2: b.x + x, z2: b.z + z)
+            }
+        }
+        let first = footprint(x: 0, z: 0, width: 4, depth: 1.45)
+        let second = footprint(x: 3.846, z: 0.08, width: 3, depth: 1.41)
+        let displaced = SurveyRoomPlacement.Pose(angle: 0.02, x: -3.2, z: 0.45)
+        let doors = [
+            SurveyOpening(wallIndex: 1, kind: .door, offset: 0.29, width: 0.91),
+            SurveyOpening(wallIndex: 7, kind: .door, offset: 0.28, width: 0.87)
+        ]
+        let walls = first + second.map(displaced.wall)
+        let rooms: [SurveySpace] = [
+            .init(name: "Locale", wallStart: 0, wallCount: 4, method: "roomplan-lidar", areaM2: 5.8,
+                  openingStart: 0, openingCount: 1),
+            .init(name: "Disimpegno", wallStart: 4, wallCount: 4, method: "roomplan-lidar", areaM2: 4.23,
+                  openingStart: 1, openingCount: 1)
+        ]
+        let record = SurveyRecord(version: 1, id: "legacy-lidar", projectId: projectId, name: "Rilievo LiDAR salvato",
+            walls: walls, openings: doors.compactMap { $0.symbol(in: walls)?.cut },
+            areaM2: 10.03, method: "roomplan-lidar-house", calibration: nil, rooms: rooms,
+            merged: .init(walls: first + second, openings: doors.prefix(1).compactMap { $0.symbol(in: first)?.cut }),
+            specifiedOpenings: doors)
+        do { try saveEditedRecord(record) }
+        catch { problem = error.localizedDescription }
+    }
+
     private static func simulatedScan() -> SurveyDraft {
         let points = SurveySketch.rectangle(width: 4, depth: 3)
         let walls = points.indices.map { index in

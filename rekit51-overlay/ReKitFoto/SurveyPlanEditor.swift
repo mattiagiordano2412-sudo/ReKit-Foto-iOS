@@ -100,7 +100,7 @@ struct SurveyPlanEditor: View {
     let save: (SurveyRecord) throws -> Void
 
     init(initial: SurveyRecord, sharedDisto: DistoConnection? = nil, save: @escaping (SurveyRecord) throws -> Void) {
-        _record = State(initialValue: initial)
+        _record = State(initialValue: initial.restoringMergedRoomPositions())
         _disto = StateObject(wrappedValue: sharedDisto ?? DistoConnection())
         ownsDisto = sharedDisto == nil
         self.save = save
@@ -313,7 +313,7 @@ struct SurveyPlanEditor: View {
                 var repaired = record
                 var changed = false
                 while recoverClosedRooms(&repaired) != nil { changed = true }
-                if changed { update { $0 = repaired } }
+                if changed { update(clearMerged: false) { $0 = repaired } }
             }
             .onChange(of: dragMode) { _ in
                 cancelWallDrawing()
@@ -533,7 +533,7 @@ struct SurveyPlanEditor: View {
     private var planCanvas: some View {
         let presentation = record.wallPresentation
         let symbols = presentation.entries.compactMap { $0.symbol(in: record.walls) }.flatMap(\.geometry)
-        return SurveyCanvas(walls: record.walls, openings: presentation.openings, furniture: visibleObjects,
+        let canvas = SurveyCanvas(walls: record.walls, openings: presentation.openings, furniture: visibleObjects,
                      reference: activeWall ?? (inlineMeasure ? selected : nil),
                      openingSymbols: symbols, draggingWalls: activeRoom == nil ? nil : activeRange,
                      onElementDrag: dragElement, dragAllowed: canDrag, targetPicked: pick,
@@ -563,6 +563,13 @@ struct SurveyPlanEditor: View {
                      wallJoinPicked: joiningWalls ? pickJoinSide : nil)
             .frame(maxWidth: .infinity, maxHeight: .infinity).clipped()
             .accessibilityElement(children: .contain).accessibilityIdentifier("surveyEditorCanvas")
+        #if DEBUG && targetEnvironment(simulator)
+        let doors = presentation.entries.filter { $0.kind.isDoor }.count
+        let hidden = record.walls.indices.filter { !presentation.hasVisibleSpan($0) }.count
+        return canvas.accessibilityValue("\(hidden) pareti nascoste, \(doors) porte")
+        #else
+        return canvas
+        #endif
     }
 
     private func moveDimension(_ key: String, _ offset: Double) {
@@ -830,10 +837,12 @@ struct SurveyPlanEditor: View {
         }
         let presentation = record.wallPresentation
         let face = presentation.faces[selected]
-        let linked = presentation.shared.compactMap { $0.other(than: selected) }
+        let exactLinks = presentation.shared.filter { !$0.inferred }
+        let linked = exactLinks.compactMap { $0.other(than: selected) }
+        let sharedFaces = presentation.shared.compactMap { $0.other(than: selected) }
         func setDepths(_ plan: inout SurveyRecord) {
             if plan.wallThicknesses == nil { plan.wallThicknesses = [:] }
-            for index in [selected] + linked { plan.wallThicknesses?[index] = value }
+            for index in [selected] + sharedFaces { plan.wallThicknesses?[index] = value }
         }
         if linked.isEmpty {
             update(clearMerged: false, setDepths)
@@ -844,7 +853,7 @@ struct SurveyPlanEditor: View {
             }
             guard let fixed = owner(selected) else { return }
             var moving = Set(linked.compactMap(owner))
-            let adjoining = presentation.shared.filter { $0.other(than: selected) == nil }
+            let adjoining = exactLinks.filter { $0.other(than: selected) == nil }
             var count = 0
             while moving.count != count {
                 count = moving.count

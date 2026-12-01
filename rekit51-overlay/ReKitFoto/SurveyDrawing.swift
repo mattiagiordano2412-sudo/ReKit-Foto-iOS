@@ -144,7 +144,8 @@ struct SurveyWallFace {
         return result
     }
 
-    static func build(walls: [SurveyWall], depths: [Double], sections: [Range<Int>] = []) -> [SurveyWallFace] {
+    static func build(walls: [SurveyWall], depths: [Double], sections: [Range<Int>] = [],
+                      scannedAreas: [Int: Double] = [:]) -> [SurveyWallFace] {
         let count = walls.count
         let valid = sections.filter { $0.lowerBound >= 0 && $0.upperBound <= count && !$0.isEmpty }
         let ranges = valid.isEmpty ? [0..<count] : valid
@@ -156,7 +157,8 @@ struct SurveyWallFace {
         }
         for range in ranges {
             let edges = Array(walls[range])
-            let polygon = SurveyOutline.corners(edges)
+            let polygon = scannedAreas[range.lowerBound].map { SurveyOutline.scannedRoomCorners(edges, area: $0) }
+                ?? SurveyOutline.corners(edges)
             let points = polygon.isEmpty ? edges.flatMap { [SurveyPoint(x: $0.x1, z: $0.z1), SurveyPoint(x: $0.x2, z: $0.z2)] } : polygon
             let centerX = points.reduce(0.0) { $0 + $1.x } / Double(max(1, points.count))
             let centerZ = points.reduce(0.0) { $0 + $1.z } / Double(max(1, points.count))
@@ -219,6 +221,7 @@ struct SurveySharedWall {
     let second: Int
     let firstSpan: ClosedRange<Double>
     let secondSpan: ClosedRange<Double>
+    var inferred = false
 
     func other(than index: Int) -> Int? {
         if index == first { return second }
@@ -276,7 +279,8 @@ struct SurveySharedWall {
                                     z: target.z + b.z * thickness + uz * longitudinal))
     }
 
-    static func find(in faces: [SurveyWallFace], sections: [Range<Int>], heights: [Double] = []) -> [Self] {
+    static func find(in faces: [SurveyWallFace], sections: [Range<Int>], heights: [Double] = [],
+                     scannedSections: Set<Int> = []) -> [Self] {
         guard sections.count > 1 else { return [] }
         let owners = Dictionary(sections.enumerated().flatMap { owner, range in range.map { ($0, owner) } },
                                 uniquingKeysWith: { first, _ in first })
@@ -288,16 +292,37 @@ struct SurveySharedWall {
                 guard let other = owners[j], owner != other else { continue }
                 let b = faces[j], peer = b.interior
                 let opposed = a.outward.x * b.outward.x + a.outward.z * b.outward.z
-                guard opposed < -0.999, abs(a.depth - b.depth) <= 0.008 else { continue }
+                guard opposed < -0.985, let span = overlap(of: peer, on: wall),
+                      let peerSpan = overlap(of: wall, on: peer) else { continue }
                 let distance = (peer.x1 - wall.x1) * a.outward.x + (peer.z1 - wall.z1) * a.outward.z
                 let farDistance = (peer.x2 - wall.x1) * a.outward.x + (peer.z2 - wall.z1) * a.outward.z
-                guard distance > 0.005, abs(distance - a.depth) <= 0.008,
-                      abs(farDistance - a.depth) <= 0.008,
-                      let span = overlap(of: peer, on: wall), let peerSpan = overlap(of: wall, on: peer) else { continue }
-                if heights.indices.contains(j), heights.indices.contains(i), heights[j] > heights[i] + 0.001 {
-                    result.append(.init(first: j, second: i, firstSpan: peerSpan, secondSpan: span))
+                let exact = opposed < -0.999 && abs(a.depth - b.depth) <= 0.008 && distance > 0.005
+                    && abs(distance - a.depth) <= 0.008 && abs(farDistance - a.depth) <= 0.008
+                if !exact {
+                    guard scannedSections.contains(sections[owner].lowerBound),
+                          scannedSections.contains(sections[other].lowerBound) else { continue }
+                    let length = min(wall.length, peer.length)
+                    let opening = min(span.upperBound - span.lowerBound, peerSpan.upperBound - peerSpan.lowerBound)
+                    let near = distance + (farDistance - distance) * peerSpan.lowerBound / peer.length
+                    let far = distance + (farDistance - distance) * peerSpan.upperBound / peer.length
+                    guard opening >= max(0.18, length * 0.5), abs(far - near) <= 0.10,
+                          (-0.20...0.22).contains(near), (-0.20...0.22).contains(far) else { continue }
+                }
+                let heightA = heights.indices.contains(i) ? heights[i] : 0
+                let heightB = heights.indices.contains(j) ? heights[j] : 0
+                let keepPeer = exact ? heightB > heightA + 0.001 : peer.length > wall.length
+                func covered(_ span: ClosedRange<Double>, length: Double) -> ClosedRange<Double> {
+                    guard !exact, span.upperBound - span.lowerBound >= 0.85 * length else { return span }
+                    let start = span.lowerBound <= 0.12 ? 0 : span.lowerBound
+                    let end = length - span.upperBound <= 0.12 ? length : span.upperBound
+                    return start...end
+                }
+                if keepPeer {
+                    result.append(.init(first: j, second: i, firstSpan: peerSpan,
+                                        secondSpan: covered(span, length: wall.length), inferred: !exact))
                 } else {
-                    result.append(.init(first: i, second: j, firstSpan: span, secondSpan: peerSpan))
+                    result.append(.init(first: i, second: j, firstSpan: span,
+                                        secondSpan: covered(peerSpan, length: peer.length), inferred: !exact))
                 }
             }
         }
@@ -328,14 +353,22 @@ struct SurveyWallPresentation {
         }
         let walls = faces.map(\.interior)
         func primary(for cut: SurveyWall, on index: Int) -> Int {
-            for link in shared where link.second == index {
-                let wall = walls[index]
+            var current = index
+            var visited: Set<Int> = [index]
+            while let target = shared.first(where: { link in
+                guard link.second == current, !visited.contains(link.first) else { return false }
+                let wall = walls[current]
                 let a = wall.projection(of: .init(x: cut.x1, z: cut.z1))
                 let b = wall.projection(of: .init(x: cut.x2, z: cut.z2))
-                if min(a, b) >= link.secondSpan.lowerBound - 0.002,
-                   max(a, b) <= link.secondSpan.upperBound + 0.002 { return link.first }
+                let tolerance = link.inferred ? 0.12 : 0.002
+                return min(a, b) >= link.secondSpan.lowerBound - tolerance
+                    && max(a, b) <= link.secondSpan.upperBound + tolerance
+                    && link.secondSpan.contains((a + b) / 2)
+            })?.first {
+                visited.insert(target)
+                current = target
             }
-            return index
+            return current
         }
         func midpointError(_ cut: SurveyWall, wall: SurveyWall) -> Double {
             let length = wall.length
@@ -1837,14 +1870,24 @@ struct SurveyRecord: Codable, Identifiable {
     }
 
     var wallFaces: [SurveyWallFace] {
-        SurveyWallFace.build(walls: walls, depths: walls.indices.map(wallDepth), sections: wallSections)
+        let areas = Dictionary(scannedWallRooms.map { ($0.wallStart, $0.areaM2 ?? 0) },
+                               uniquingKeysWith: { first, _ in first })
+        return SurveyWallFace.build(walls: walls, depths: walls.indices.map(wallDepth), sections: wallSections,
+                                    scannedAreas: areas)
+    }
+
+    private var scannedWallRooms: [SurveySpace] {
+        guard method == "roomplan-lidar-house", mergedRoomPlacementVerified == true else { return [] }
+        return (rooms ?? []).filter { $0.method == "roomplan-lidar" }
     }
 
     var wallPresentation: SurveyWallPresentation {
         let faces = wallFaces
         let heights = walls.indices.map { wallHeight($0) ?? 2.7 }
-        return SurveyWallPresentation(faces: faces, shared: SurveySharedWall.find(in: faces, sections: wallSections, heights: heights),
-                                      openings: openings, entries: specifiedOpenings ?? [])
+        let shared = SurveySharedWall.find(in: faces, sections: wallSections, heights: heights,
+                                           scannedSections: Set(scannedWallRooms.map(\.wallStart)))
+        return SurveyWallPresentation(faces: faces, shared: shared, openings: openings,
+                                      entries: specifiedOpenings ?? [])
     }
 
     var diagonalDimensions: [SurveyWall] {

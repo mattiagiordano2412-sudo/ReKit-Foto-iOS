@@ -197,6 +197,34 @@ import Foundation
         precondition(thicker.count == 1 && thickPresentation.hasVisibleSpan(1) && !thickPresentation.hasVisibleSpan(7))
         precondition(SurveySharedWall.find(in: sourceFaces, sections: partitions).isEmpty)
 
+        let legacyWalls = footprint(x: 0, z: 0, width: 4, depth: 1.45)
+            + footprint(x: 3.846, z: 0.08, width: 3, depth: 1.41)
+        let legacyDoors = [
+            SurveyOpening(wallIndex: 1, kind: .door, offset: 0.29, width: 0.91, height: 2.1, sill: 0),
+            SurveyOpening(wallIndex: 7, kind: .door, offset: 0.28, width: 0.87, height: 2.1, sill: 0),
+            SurveyOpening(wallIndex: 4, kind: .window, offset: 1.1, width: 0.82, height: 1, sill: 0.9)
+        ]
+        let legacyRooms: [SurveySpace] = [
+            .init(name: "Locale", wallStart: 0, wallCount: 4, method: "roomplan-lidar", areaM2: 5.8),
+            .init(name: "Disimpegno", wallStart: 4, wallCount: 4, method: "roomplan-lidar", areaM2: 4.23)
+        ]
+        var legacy = SurveyRecord(version: 1, id: "legacy", projectId: "rekit-qa", name: "Rilievo esistente",
+            walls: legacyWalls, openings: legacyDoors.compactMap { $0.symbol(in: legacyWalls)?.cut },
+            areaM2: 10.03, method: "roomplan-lidar-house", calibration: nil, rooms: legacyRooms,
+            specifiedOpenings: legacyDoors)
+        precondition(legacy.wallPresentation.entries.count == 3)
+        legacy.mergedRoomPlacementVerified = true
+        let reread = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(legacy))
+        let recoveredPresentation = reread.wallPresentation
+        precondition(recoveredPresentation.shared.count == 1 && recoveredPresentation.shared.first?.inferred == true)
+        precondition(recoveredPresentation.hasVisibleSpan(1) && !recoveredPresentation.hasVisibleSpan(7))
+        precondition(recoveredPresentation.entries.filter { $0.kind.isDoor }.map(\.id) == [legacyDoors[0].id])
+        precondition(recoveredPresentation.openings.count == 2 && reread.walls[7].x1 == 3.846)
+        legacy.wallThicknesses = [1: 0.28, 7: 0.28]
+        precondition(legacy.wallPresentation.faces[1].depth == 0.28 && !legacy.wallPresentation.hasVisibleSpan(7))
+        for index in 4..<8 { legacy.walls[index] = legacy.walls[index].transformed(originX: -0.60) }
+        precondition(legacy.wallPresentation.shared.isEmpty)
+
         let firstRoom = footprint(x: 0, z: 0, width: 4, depth: 3)
         let shortRoom = footprint(x: 4, z: 0.4, width: 2.2, depth: 2.6)
         let doorway = SurveyWall(x1: 4, z1: 1.15, x2: 4, z2: 2)

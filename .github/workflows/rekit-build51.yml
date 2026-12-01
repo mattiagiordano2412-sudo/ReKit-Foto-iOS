@@ -1,4 +1,4 @@
-name: ReKit iPhone build 71
+name: ReKit iPhone build 72
 
 on:
   workflow_dispatch:
@@ -13,8 +13,8 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-26-intel
-    timeout-minutes: 22
+    runs-on: macos-26
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
@@ -36,6 +36,23 @@ jobs:
           set -euo pipefail
           xcrun swiftc ReKitFoto/PhotoArchive.swift ReKitFoto/SurveyDrawing.swift Checks/ArchiveAndSurveyCheck.swift -o "$RUNNER_TEMP/rekit-check"
           "$RUNNER_TEMP/rekit-check"
+      - name: Verifica apertura, modifica e riapertura sul simulatore
+        working-directory: ${{ env.REKIT_ROOT }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; groups=json.load(sys.stdin)["devices"]; print(next(d["udid"] for k,values in sorted(groups.items(),reverse=True) if "iOS" in k for d in values if d["name"].startswith("iPhone")))')
+          xcodebuild test -project ReKitFoto.xcodeproj -scheme ReKitSimulator -destination "id=$device" \
+            -only-testing:ReKitFotoUITests/HomeFlowTests/testDrawSaveAndReopenAPlanWithoutCamera \
+            -only-testing:ReKitFotoUITests/HomeFlowTests/testReopenSavedLidarSurveyShowsOneSharedWallAndDoor \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/ReKitTests.xcresult" CODE_SIGNING_ALLOWED=NO \
+            | awk '/error:|warning:|Test Case|TEST/ {print; fflush()}'
+      - uses: actions/upload-artifact@v4
+        if: ${{ failure() }}
+        with:
+          name: ReKit-tests
+          path: ${{ runner.temp }}/ReKitTests.xcresult
+          if-no-files-found: ignore
       - name: Compila per iPhone
         working-directory: ${{ env.REKIT_ROOT }}
         run: |
@@ -48,8 +65,8 @@ jobs:
           app="$RUNNER_TEMP/ReKitProducts/ReKitFoto.app"
           info="$app/Info.plist"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$info")" = it.rekit.foto
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info")" = 71
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" = 2.10.29
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$info")" = 72
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")" = 2.10.30
           xcrun lipo "$app/ReKitFoto" -verify_arch arm64
           for file in ReKitFoto/SurveyAssets/Library/*; do
             cmp "$file" "$app/SurveyAssets/Library/$(basename "$file")"
@@ -60,17 +77,11 @@ jobs:
           stage="$RUNNER_TEMP/package"
           mkdir -p "$stage/Payload" "$GITHUB_WORKSPACE/artifacts"
           ditto "$app" "$stage/Payload/ReKitFoto.app"
-          ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-2.10.29-build71.ipa"
+          ipa="$GITHUB_WORKSPACE/artifacts/ReKit-Foto-iPhone-2.10.30-build72.ipa"
           (cd "$stage" && zip -qry "$ipa" Payload)
           unzip -tq "$ipa"
       - uses: actions/upload-artifact@v4
         with:
-          name: ReKit-Foto-iPhone-2.10.29-build71
+          name: ReKit-Foto-iPhone-2.10.30-build72
           path: artifacts/*.ipa
           if-no-files-found: error
-      - name: Verifica la riscansione sul simulatore
-        working-directory: ${{ env.REKIT_ROOT }}
-        run: |
-          set -euo pipefail
-          device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; groups=json.load(sys.stdin)["devices"]; print(next(d["udid"] for k,values in sorted(groups.items(),reverse=True) if "iOS" in k for d in values if d["name"].startswith("iPhone")))')
-          xcodebuild test -project ReKitFoto.xcodeproj -scheme ReKitSimulator -destination "id=$device" -only-testing:ReKitFotoUITests/HomeFlowTests/testDrawSaveAndReopenAPlanWithoutCamera -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO | awk '/error:|warning:|Test Case|TEST/ {print}'
