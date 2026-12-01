@@ -19,7 +19,7 @@ struct SurveyPlanEditor: View {
     @State private var confirmFurnitureDeletion = false
     @State private var drawingWall = false
     @State private var newWallStart: SurveyPoint?
-    @State private var newWallThickness = "0,15"
+    @State private var newWallThickness = "0,11"
     @State private var multiSelect = false
     @State private var previewModel: URL?
     @State private var replaceFurniture = false
@@ -972,7 +972,7 @@ struct SurveyPlanEditor: View {
         inlineMeasure = false
         measureFocused = false
         newWallStart = nil
-        newWallThickness = "0,15"
+        newWallThickness = "0,11"
         drawingWall = true
     }
 
