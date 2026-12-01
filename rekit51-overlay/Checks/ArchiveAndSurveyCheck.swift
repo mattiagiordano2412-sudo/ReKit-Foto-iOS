@@ -196,8 +196,8 @@ import Foundation
         let thickPresentation = SurveyWallPresentation(faces: thickerFaces, shared: thicker, openings: [], entries: [])
         precondition(thicker.count == 1 && thickPresentation.hasVisibleSpan(1) && !thickPresentation.hasVisibleSpan(7))
         precondition(SurveySharedWall.find(in: sourceFaces, sections: partitions).isEmpty)
-        let touching = fixedRoom + footprint(x: 4, z: 0, width: 2, depth: 3)
-        let touchingFaces = SurveyWallFace.build(walls: touching, depths: Array(repeating: 0.15, count: 8), sections: partitions)
+        let touchingRooms = fixedRoom + footprint(x: 4, z: 0, width: 2, depth: 3)
+        let touchingFaces = SurveyWallFace.build(walls: touchingRooms, depths: Array(repeating: 0.15, count: 8), sections: partitions)
         precondition(SurveySharedWall.find(in: touchingFaces, sections: partitions).first?.coincident == true)
 
         let legacyWalls = footprint(x: 0, z: 0, width: 4, depth: 1.45)
