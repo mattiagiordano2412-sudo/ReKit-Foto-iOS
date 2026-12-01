@@ -188,7 +188,7 @@ struct SurveyWallQuote: Identifiable {
         let wall = walls[selected]
         guard wall.length > 0.09 else { return [] }
         let ux = (wall.x2 - wall.x1) / wall.length, uz = (wall.z2 - wall.z1) / wall.length
-        var closest: [Double: Self] = [:]
+        var quotes: [Self] = []
         for j in range where j != selected {
             let reference = walls[j]
             let dx = reference.x2 - reference.x1, dz = reference.z2 - reference.z1
@@ -204,12 +204,10 @@ struct SurveyWallQuote: Identifiable {
             let gap = (fixed.x - pivot.x) * -uz + (fixed.z - pivot.z) * ux
             guard abs(gap) > 0.08 else { continue }
             let side: Double = gap > 0 ? 1 : -1
-            if abs(gap) < (closest[side]?.value ?? .infinity) {
-                closest[side] = .init(kind: .distance, wall: selected, reference: j, pivot: pivot,
-                                      label: fixed, value: abs(gap), direction: side)
-            }
+            quotes.append(.init(kind: .distance, wall: selected, reference: j, pivot: pivot,
+                                label: fixed, value: abs(gap), direction: side))
         }
-        return [closest[-1], closest[1]].compactMap { $0 }
+        return quotes
     }
 }
 

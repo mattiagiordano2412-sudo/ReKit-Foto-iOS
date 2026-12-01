@@ -91,6 +91,17 @@ import Foundation
         precondition(selectedAngles.count == 2 && selectedAngles.allSatisfy { $0.wall == 0 })
         let distances = SurveyWallQuote.distances(walls: roomFromSketch.walls, selected: 0, range: roomFromSketch.walls.indices)
         precondition(distances.count == 1 && distances[0].reference == 2 && abs(distances[0].value - 3) < 0.001)
+        let steppedWalls = [
+            SurveyWall(x1: 0, z1: 0, x2: 0, z2: 7),
+            SurveyWall(x1: 4, z1: 0, x2: 4, z2: 3),
+            SurveyWall(x1: 6, z1: 7, x2: 6, z2: 3),
+            SurveyWall(x1: -2, z1: 8, x2: -2, z2: 10),
+            SurveyWall(x1: 0, z1: 7, x2: 6, z2: 7)
+        ]
+        let steppedQuotes = SurveyWallQuote.distances(walls: steppedWalls, selected: 0, range: steppedWalls.indices)
+        precondition(steppedQuotes.map(\.reference) == [1, 2])
+        precondition(steppedQuotes.map(\.value) == [4, 6])
+        precondition(steppedQuotes.map(\.label) == [.init(x: 4, z: 1.5), .init(x: 6, z: 5)])
         var lowered = roomFromSketch
         let triangles: [Float] = [
             0.19, 2.3, 0.19, 0.26, 2.3, 0.19, 0.19, 2.3, 0.26,

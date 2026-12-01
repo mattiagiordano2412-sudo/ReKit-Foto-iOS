@@ -423,8 +423,7 @@ struct SurveyPlanEditor: View {
                 quotes.removeAll { $0.wall == activeWall || $0.reference == activeWall }
                 quotes += SurveyWallQuote.angles(walls: record.walls, sections: record.wallSections, selected: activeWall)
             }
-            let range = record.wallSections.first { $0.contains(activeWall) } ?? record.walls.indices
-            quotes += SurveyWallQuote.distances(walls: record.walls, selected: activeWall, range: range)
+            quotes += SurveyWallQuote.distances(walls: record.walls, selected: activeWall, range: record.walls.indices)
         }
         return quotes
     }

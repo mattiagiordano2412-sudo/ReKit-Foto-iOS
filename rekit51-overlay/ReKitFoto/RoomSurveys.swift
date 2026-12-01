@@ -12,6 +12,10 @@ struct RoomSurveysView: View {
     let projectId: String
     let roomName: String
     @State private var records: [SurveyRecord] = []
+    @State private var recordDates: [String: Date] = [:]
+    @State private var selectingRecords = false
+    @State private var selectedRecords: Set<String> = []
+    @State private var confirmRecordDeletion = false
     @StateObject private var disto = DistoConnection()
     private enum CaptureMode: String, Identifiable {
         case guided, lidar
@@ -77,13 +81,36 @@ struct RoomSurveysView: View {
                 Text("Per inserire aperture e arredi in automatico, usa la scansione LiDAR. Puoi salvare anche il video.")
                     .font(.footnote).foregroundStyle(.secondary)
             }
-            ForEach(records) { record in
-                NavigationLink(record.isDraft == true ? "Riprendi bozza · " + record.name : record.name) {
-                    detail(record)
-                }.accessibilityIdentifier("savedSurvey-\(record.name)")
+            if !records.isEmpty {
+                Section("Rilievi salvati") {
+                    ForEach(records) { record in
+                        savedRecordRow(record)
+                    }
+                }
             }
         }
         .navigationTitle("Disegna rilievo")
+        .toolbar {
+            if selectingRecords {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Annulla", action: endRecordSelection)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Elimina", role: .destructive) { confirmRecordDeletion = true }
+                        .disabled(selectedRecords.isEmpty)
+                }
+            } else if !records.isEmpty {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Seleziona") { selectingRecords = true }
+                }
+            }
+        }
+        .confirmationDialog("Eliminare i rilievi selezionati?", isPresented: $confirmRecordDeletion,
+                            titleVisibility: .visible) {
+            Button("Elimina (\(selectedRecords.count))", role: .destructive, action: deleteSelectedRecords)
+        } message: {
+            Text("Eliminerai i rilievi selezionati, inclusi tutti i loro locali, le foto delle pareti e i video associati.")
+        }
         .onAppear(perform: reload)
         .sheet(isPresented: $sketch) {
             SurveySketchView(project: projectId, roomName: roomName, showPlanName: true, sharedDisto: disto) { record in
@@ -127,6 +154,87 @@ struct RoomSurveysView: View {
         .alert("Disegna rilievo", isPresented: Binding(get: { !problem.isEmpty }, set: { if !$0 { problem = "" } })) {
             Button("OK") { problem = "" }
         } message: { Text(problem) }
+    }
+
+    @ViewBuilder private func savedRecordRow(_ record: SurveyRecord) -> some View {
+        let title = record.isDraft == true ? "Riprendi bozza · " + record.name : record.name
+        let checked = selectedRecords.contains(record.id)
+        let label = VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+            if let date = recordDates[record.id] {
+                Text(date.formatted(date: .abbreviated, time: .shortened))
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+        }
+        if selectingRecords {
+            Button {
+                if checked { selectedRecords.remove(record.id) }
+                else { selectedRecords.insert(record.id) }
+            } label: {
+                HStack {
+                    Image(systemName: checked ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                    label
+                    Spacer()
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(checked ? .isSelected : [])
+        } else {
+            NavigationLink { detail(record) } label: { label }
+                .accessibilityIdentifier("savedSurvey-\(record.name)")
+                .highPriorityGesture(LongPressGesture().onEnded { _ in
+                    selectedRecords.insert(record.id)
+                    selectingRecords = true
+                })
+        }
+    }
+
+    private func endRecordSelection() {
+        selectedRecords.removeAll()
+        selectingRecords = false
+    }
+
+    private func deleteSelectedRecords() {
+        let manager = FileManager.default
+        var failed: [String] = []
+        var cleanupFailed = false
+        for record in records where selectedRecords.contains(record.id) {
+            guard !record.id.isEmpty, record.id != ".", record.id != "..",
+                  !record.id.contains("/"), !record.id.contains("\\") else {
+                failed.append(record.name)
+                continue
+            }
+            let survey = folder.appendingPathComponent(record.id + ".json", isDirectory: false)
+            let media = videoFolder(record.id)
+            let stagedMedia = folder.appendingPathComponent(".eliminato-" + UUID().uuidString, isDirectory: true)
+            do {
+                if manager.fileExists(atPath: media.path) {
+                    try manager.moveItem(at: media, to: stagedMedia)
+                }
+                do {
+                    try manager.removeItem(at: survey)
+                } catch {
+                    if manager.fileExists(atPath: stagedMedia.path) {
+                        do { try manager.moveItem(at: stagedMedia, to: media) }
+                        catch { cleanupFailed = true }
+                    }
+                    throw error
+                }
+                if manager.fileExists(atPath: stagedMedia.path) {
+                    do { try manager.removeItem(at: stagedMedia) }
+                    catch { cleanupFailed = true }
+                }
+            } catch {
+                failed.append(record.name)
+            }
+        }
+        endRecordSelection()
+        reload()
+        var issues: [String] = []
+        if !failed.isEmpty { issues.append("Impossibile eliminare i rilievi " + failed.joined(separator: ", ") + ".") }
+        if cleanupFailed { issues.append("Impossibile completare la rimozione dei video associati.") }
+        problem = issues.joined(separator: "\n")
     }
 
     private func initialDraft(_ mode: CaptureMode) -> SurveyDraft? {
@@ -212,14 +320,16 @@ struct RoomSurveysView: View {
 
     private func reload() {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
-        records = files.filter { $0.pathExtension == "json" }.sorted {
-            let first = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let second = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return first > second
-        }.compactMap {
-            guard let bytes = try? Data(contentsOf: $0) else { return nil }
-            return try? JSONDecoder().decode(SurveyRecord.self, from: bytes)
-        }
+        let entries = files.filter { $0.pathExtension == "json" }.compactMap { url -> (SurveyRecord, Date?)? in
+            guard let bytes = try? Data(contentsOf: url),
+                  let record = try? JSONDecoder().decode(SurveyRecord.self, from: bytes),
+                  url.lastPathComponent == record.id + ".json" else { return nil }
+            let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+            return (record, date)
+        }.sorted { ($0.1 ?? .distantPast) > ($1.1 ?? .distantPast) }
+        records = entries.map { $0.0 }
+        recordDates = [:]
+        for (record, date) in entries { recordDates[record.id] = date }
     }
 }
 
