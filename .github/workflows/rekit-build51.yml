@@ -13,10 +13,10 @@ permissions:
 
 jobs:
   iphone:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
-    timeout-minutes: 35
+    timeout-minutes: 46
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +40,7 @@ jobs:
           "$RUNNER_TEMP/rekit-check"
       - name: Avvia il simulatore e compila i test
         working-directory: ${{ env.REKIT_ROOT }}
-        timeout-minutes: 12
+        timeout-minutes: 18
         run: |
           set -euo pipefail
           device=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; groups=json.load(sys.stdin)["devices"]; print(next(d["udid"] for k,values in sorted(groups.items(),reverse=True) if "iOS" in k for d in values if d["name"].startswith("iPhone")))')
@@ -52,7 +52,7 @@ jobs:
           xcrun simctl bootstatus "$device" -b
       - name: Verifica apertura, modifica e riapertura sul simulatore
         working-directory: ${{ env.REKIT_ROOT }}
-        timeout-minutes: 16
+        timeout-minutes: 20
         run: |
           set -euo pipefail
           xcodebuild test-without-building -project ReKitFoto.xcodeproj -scheme ReKitSimulator -destination "id=$REKIT_SIMULATOR" \
