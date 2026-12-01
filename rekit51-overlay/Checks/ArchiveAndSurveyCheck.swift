@@ -208,13 +208,13 @@ import Foundation
             .init(name: "Locale", wallStart: 0, wallCount: 4, method: "roomplan-lidar", areaM2: 5.8),
             .init(name: "Disimpegno", wallStart: 4, wallCount: 4, method: "roomplan-lidar", areaM2: 4.23)
         ]
-        var legacy = SurveyRecord(version: 1, id: "legacy", projectId: "rekit-qa", name: "Rilievo esistente",
+        var savedLidar = SurveyRecord(version: 1, id: "legacy", projectId: "rekit-qa", name: "Rilievo esistente",
             walls: legacyWalls, openings: legacyDoors.compactMap { $0.symbol(in: legacyWalls)?.cut },
             areaM2: 10.03, method: "roomplan-lidar-house", calibration: nil, rooms: legacyRooms,
             specifiedOpenings: legacyDoors)
-        precondition(legacy.wallPresentation.entries.count == 3)
-        legacy.mergedRoomPlacementVerified = true
-        let reread = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(legacy))
+        precondition(savedLidar.wallPresentation.entries.count == 3)
+        savedLidar.mergedRoomPlacementVerified = true
+        let reread = try JSONDecoder().decode(SurveyRecord.self, from: JSONEncoder().encode(savedLidar))
         let recoveredPresentation = reread.wallPresentation
         precondition(recoveredPresentation.shared.count == 1 && recoveredPresentation.shared.first?.inferred == true)
         precondition(recoveredPresentation.hasVisibleSpan(1) && !recoveredPresentation.hasVisibleSpan(7))
@@ -227,10 +227,10 @@ import Foundation
         let editedLegacy = try reread.replacingOpening(movedDoor)
         precondition(editedLegacy.openings.count == 2 && editedLegacy.specifiedOpenings?.count == 2)
         precondition(editedLegacy.wallPresentation.entries.filter { $0.kind.isDoor }.first?.offset == 0.02)
-        legacy.wallThicknesses = [1: 0.28, 7: 0.28]
-        precondition(legacy.wallPresentation.faces[1].depth == 0.28 && !legacy.wallPresentation.hasVisibleSpan(7))
-        for index in 4..<8 { legacy.walls[index] = legacy.walls[index].transformed(originX: -0.60) }
-        precondition(legacy.wallPresentation.shared.isEmpty)
+        savedLidar.wallThicknesses = [1: 0.28, 7: 0.28]
+        precondition(savedLidar.wallPresentation.faces[1].depth == 0.28 && !savedLidar.wallPresentation.hasVisibleSpan(7))
+        for index in 4..<8 { savedLidar.walls[index] = savedLidar.walls[index].transformed(originX: -0.60) }
+        precondition(savedLidar.wallPresentation.shared.isEmpty)
 
         let firstRoom = footprint(x: 0, z: 0, width: 4, depth: 3)
         let shortRoom = footprint(x: 4, z: 0.4, width: 2.2, depth: 2.6)
