@@ -2458,6 +2458,7 @@ struct OpeningEditor: View {
                 Picker("Tipo", selection: $entry.kind) {
                     ForEach(SurveyOpeningKind.allCases) { Text($0.rawValue).tag($0) }
                 }.onChange(of: entry.kind) { kind in
+                    if entry.model?.kind != kind { entry.model = nil }
                     if entry.profile == nil {
                         height = kind.hasSill ? "1,2" : "2,1"
                         sill = kind.hasSill ? "0,9" : "0"
@@ -2465,6 +2466,9 @@ struct OpeningEditor: View {
                     if !kind.hasSill {
                         verticalReference = .floor
                     }
+                }
+                if let model = entry.model, model.kind == entry.kind {
+                    LabeledContent("Apertura rilevata", value: model.rawValue)
                 }
                 if entry.kind != .void {
                     Picker("Modello della libreria", selection: Binding(get: { entry.style }, set: { entry.libraryStyle = $0 })) {

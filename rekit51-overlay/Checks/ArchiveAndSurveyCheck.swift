@@ -461,6 +461,16 @@ import Foundation
         let placed = [linked, curtain, doorDetection].compactMap { $0.placed(in: [scannedWall]) }
         precondition(placed.map(\.kind) == [.french, .window, .door])
         precondition(placed.allSatisfy { abs($0.width - 1.4) < 0.0001 })
+        for model in SurveyOpeningModel.allCases {
+            var classified = placed[2]
+            model.apply(to: &classified, sill: 0.75)
+            let saved = try JSONDecoder().decode(SurveyOpening.self, from: JSONEncoder().encode(classified))
+            precondition(saved.model == model && saved.kind == model.kind)
+            precondition(saved.width == placed[2].width && saved.offset == placed[2].offset && saved.height == placed[2].height)
+            precondition(saved.level == (model.kind.hasSill ? 0.75 : 0))
+        }
+        let legacyOpening = try JSONDecoder().decode(SurveyOpening.self, from: JSONEncoder().encode(placed[2]))
+        precondition(legacyOpening.model == nil)
         let shiftedWall = scannedWall.transformed(originZ: -0.4)
         let shiftedCut = placed[0].symbol(in: [shiftedWall])?.cut
         precondition(shiftedCut?.z1 == 0.4 && shiftedCut?.x1 == 1)

@@ -2028,6 +2028,129 @@ private struct SurveyWallCamera: UIViewRepresentable {
     func updateUIView(_ uiView: ARSCNView, context: Context) {}
 }
 
+private final class SurveyScanPreview: UIView {
+    var room: CapturedRoom? { didSet { setNeedsDisplay() } }
+    var isThreeDimensional = false { didSet { setNeedsDisplay() } }
+    var cameraPosition: CGPoint? { didSet { setNeedsDisplay() } }
+    var cameraDirection: CGVector = .zero
+
+    override func draw(_ rect: CGRect) {
+        guard let room, let context = UIGraphicsGetCurrentContext() else { return }
+        func project(_ point: SIMD4<Float>) -> CGPoint {
+            if isThreeDimensional {
+                return CGPoint(x: CGFloat(point.x - point.z),
+                               y: CGFloat((point.x + point.z) * 0.48 - point.y * 1.15))
+            }
+            return CGPoint(x: CGFloat(point.x), y: CGFloat(point.z))
+        }
+        func face(_ surface: CapturedRoom.Surface) -> [CGPoint] {
+            let x = surface.dimensions.x / 2, y = surface.dimensions.y / 2
+            let top = isThreeDimensional ? y : -y
+            return [SIMD4(-x, -y, 0, 1), SIMD4(x, -y, 0, 1), SIMD4(x, top, 0, 1), SIMD4(-x, top, 0, 1)]
+                .map { project(surface.transform * $0) }
+        }
+        let walls = room.walls.map(face).filter { $0.allSatisfy { $0.x.isFinite && $0.y.isFinite } }
+        let points = walls.flatMap { $0 }
+        guard let minX = points.map(\.x).min(), let maxX = points.map(\.x).max(),
+              let minY = points.map(\.y).min(), let maxY = points.map(\.y).max() else { return }
+        let area = bounds.insetBy(dx: 10, dy: 10)
+        let scale = min(area.width / max(0.5, maxX - minX), area.height / max(0.5, maxY - minY))
+        func fitted(_ point: CGPoint) -> CGPoint {
+            CGPoint(x: area.midX + (point.x - (minX + maxX) / 2) * scale,
+                    y: area.midY + (point.y - (minY + maxY) / 2) * scale)
+        }
+        func shape(_ points: [CGPoint], color: UIColor, fill: Bool) {
+            guard points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }) else { return }
+            context.beginPath()
+            context.addLines(between: points.map(fitted))
+            context.setStrokeColor(color.cgColor)
+            if fill {
+                context.closePath()
+                context.setFillColor(color.withAlphaComponent(0.20).cgColor)
+                context.drawPath(using: .fillStroke)
+            } else {
+                context.strokePath()
+            }
+        }
+        context.setLineCap(.round)
+        context.setLineWidth(isThreeDimensional ? 1 : 2)
+        for wall in walls { shape(wall, color: .white, fill: isThreeDimensional) }
+        for surface in room.openings + room.doors + room.windows {
+            shape(face(surface), color: .systemTeal, fill: isThreeDimensional)
+        }
+        if isThreeDimensional {
+            for object in room.objects {
+                let x = object.dimensions.x / 2, y = object.dimensions.y / 2, z = object.dimensions.z / 2
+                let top = [SIMD4(-x, y, -z, 1), SIMD4(x, y, -z, 1), SIMD4(x, y, z, 1), SIMD4(-x, y, z, 1)]
+                let bottom = top.map { SIMD4($0.x, -y, $0.z, $0.w) }
+                for index in top.indices {
+                    let next = (index + 1) % top.count
+                    shape([top[index], bottom[index], bottom[next], top[next]].map { project(object.transform * $0) },
+                          color: .systemGray2, fill: true)
+                }
+                shape(top.map { project(object.transform * $0) }, color: .systemGray2, fill: true)
+            }
+        } else if let cameraPosition, cameraPosition.x.isFinite, cameraPosition.y.isFinite {
+            let origin = fitted(cameraPosition)
+            let length = hypot(cameraDirection.dx, cameraDirection.dy)
+            if length > 0.01 {
+                let dx = cameraDirection.dx / length, dy = cameraDirection.dy / length
+                context.beginPath()
+                context.addLines(between: [CGPoint(x: origin.x + 10 * dx, y: origin.y + 10 * dy),
+                    CGPoint(x: origin.x - 4 * dx + 4 * dy, y: origin.y - 4 * dy - 4 * dx),
+                    CGPoint(x: origin.x - 4 * dx - 4 * dy, y: origin.y - 4 * dy + 4 * dx)])
+                context.closePath()
+                context.setFillColor(UIColor.systemGreen.cgColor)
+                context.fillPath()
+            }
+        }
+    }
+}
+
+private final class SurveyRoomCaptureObserver: RoomCaptureSessionDelegate {
+    private weak var original: (any RoomCaptureSessionDelegate)?
+    private let update: (CapturedRoom) -> Void
+    private let finish: (CapturedRoomData, Error?) -> Void
+
+    init(session: RoomCaptureSession, update: @escaping (CapturedRoom) -> Void,
+         finish: @escaping (CapturedRoomData, Error?) -> Void) {
+        original = session.delegate
+        self.update = update
+        self.finish = finish
+        session.delegate = self
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didStartWith configuration: RoomCaptureSession.Configuration) {
+        original?.captureSession(session, didStartWith: configuration)
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didUpdate room: CapturedRoom) {
+        original?.captureSession(session, didUpdate: room)
+        update(room)
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didAdd room: CapturedRoom) {
+        original?.captureSession(session, didAdd: room)
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didChange room: CapturedRoom) {
+        original?.captureSession(session, didChange: room)
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didRemove room: CapturedRoom) {
+        original?.captureSession(session, didRemove: room)
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didProvide instruction: RoomCaptureSession.Instruction) {
+        original?.captureSession(session, didProvide: instruction)
+    }
+
+    func captureSession(_ session: RoomCaptureSession, didEndWith data: CapturedRoomData, error: Error?) {
+        if let original { original.captureSession(session, didEndWith: data, error: error) }
+        else { finish(data, error) }
+    }
+}
+
 private final class SurveyCameraController: UIViewController, RoomCaptureViewDelegate, ARSCNViewDelegate {
     static var canScanAutomatically: Bool {
         if #available(iOS 17.0, *) { return RoomCaptureSession.isSupported }
@@ -2072,6 +2195,15 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
     private let textureContext = CIContext(options: [.cacheIntermediates: false])
     private var transferredVideos = false
     private var lidar: RoomCaptureView?
+    private var captureObserver: SurveyRoomCaptureObserver?
+    private let livePlan = SurveyScanPreview()
+    private let livePlanMode = UISegmentedControl(items: ["2D", "3D"])
+    private let openingButton = UIButton(type: .system)
+    private let openingHighlight = CAShapeLayer()
+    private var liveOpenings: [CapturedRoom.Surface] = []
+    private var focusedOpening: UUID?
+    private var openingModels: [UUID: (surface: CapturedRoom.Surface, model: SurveyOpeningModel)] = [:]
+    private var openingModelOrder: [UUID] = []
     private var guided: ARSCNView?
     private var corners: [ARAnchor] = []
     private var floorY: Float?
@@ -2155,6 +2287,12 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
                     capture.isModelEnabled = true
                     self.lidar = capture
                     self.addCamera(capture, aboveControls: true)
+                    self.installLiveScanControls(over: capture)
+                    self.captureObserver = SurveyRoomCaptureObserver(session: capture.captureSession, update: { [weak self] room in
+                        DispatchQueue.main.async { self?.updateLiveScan(room) }
+                    }, finish: { [weak self] data, error in
+                        DispatchQueue.main.async { _ = self?.captureView(shouldPresent: data, error: error) }
+                    })
                     self.soffitOverlay.fillColor = UIColor.clear.cgColor
                     self.soffitOverlay.strokeColor = UIColor.systemOrange.cgColor
                     self.soffitOverlay.lineWidth = 3
@@ -2200,6 +2338,132 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         NSLayoutConstraint.activate([camera.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             camera.trailingAnchor.constraint(equalTo: view.trailingAnchor), camera.topAnchor.constraint(equalTo: view.topAnchor),
             camera.bottomAnchor.constraint(equalTo: bottom)])
+    }
+
+    private func installLiveScanControls(over camera: UIView) {
+        openingHighlight.strokeColor = UIColor.systemTeal.cgColor
+        openingHighlight.fillColor = UIColor.systemTeal.withAlphaComponent(0.16).cgColor
+        openingHighlight.lineWidth = 3
+        camera.layer.addSublayer(openingHighlight)
+
+        livePlan.backgroundColor = UIColor.black.withAlphaComponent(0.78)
+        livePlan.layer.cornerRadius = 12
+        livePlan.clipsToBounds = true
+        livePlan.isHidden = true
+        livePlanMode.selectedSegmentIndex = 0
+        livePlanMode.accessibilityLabel = "Vista del rilievo in corso"
+        livePlanMode.backgroundColor = .secondarySystemBackground
+        livePlanMode.isHidden = true
+        livePlanMode.addAction(UIAction { [weak self] _ in
+            guard let self else { return }
+            self.livePlan.isThreeDimensional = self.livePlanMode.selectedSegmentIndex == 1
+        }, for: .valueChanged)
+        openingButton.configuration = .filled()
+        openingButton.configuration?.baseBackgroundColor = UIColor(red: 0, green: 0.427, blue: 0.553, alpha: 1)
+        openingButton.showsMenuAsPrimaryAction = true
+        openingButton.accessibilityIdentifier = "liveOpeningType"
+        openingButton.isHidden = true
+        for overlay in [livePlan, livePlanMode, openingButton] as [UIView] {
+            overlay.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(overlay)
+        }
+        let safe = view.safeAreaLayoutGuide
+        NSLayoutConstraint.activate([
+            livePlan.leadingAnchor.constraint(equalTo: safe.leadingAnchor, constant: 12),
+            livePlan.topAnchor.constraint(equalTo: safe.topAnchor, constant: 12),
+            livePlan.widthAnchor.constraint(equalToConstant: 146),
+            livePlan.heightAnchor.constraint(equalToConstant: 123),
+            livePlanMode.leadingAnchor.constraint(equalTo: livePlan.leadingAnchor),
+            livePlanMode.trailingAnchor.constraint(equalTo: livePlan.trailingAnchor),
+            livePlanMode.topAnchor.constraint(equalTo: livePlan.bottomAnchor, constant: 5),
+            openingButton.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+            openingButton.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 12),
+            openingButton.trailingAnchor.constraint(lessThanOrEqualTo: safe.trailingAnchor, constant: -12),
+            openingButton.bottomAnchor.constraint(equalTo: camera.bottomAnchor, constant: -10),
+            openingButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44)
+        ])
+    }
+
+    private func updateLiveScan(_ room: CapturedRoom) {
+        guard active, !completed else { return }
+        livePlan.room = room
+        liveOpenings = room.doors + room.windows + room.openings
+        for surface in liveOpenings {
+            if let choice = openingModels[surface.identifier] {
+                openingModels[surface.identifier] = (surface, choice.model)
+            }
+        }
+    }
+
+    private func updateLiveScanOverlay(_ frame: ARFrame, in size: CGSize) {
+        guard size.width > 0, size.height > 0,
+              let orientation = view.window?.windowScene?.interfaceOrientation else { return }
+        let camera = frame.camera
+        let position = camera.transform.columns.3, direction = -camera.transform.columns.2
+        livePlan.cameraPosition = CGPoint(x: CGFloat(position.x), y: CGFloat(position.z))
+        livePlan.cameraDirection = CGVector(dx: CGFloat(direction.x), dy: CGFloat(direction.z))
+        let inverse = simd_inverse(camera.transform)
+        let aim = CGPoint(x: size.width / 2, y: size.height / 2)
+        let candidate = liveOpenings.compactMap { surface -> (CapturedRoom.Surface, [CGPoint], CGFloat)? in
+            let width = surface.dimensions.x / 2, height = surface.dimensions.y / 2
+            guard width >= 0.125, height >= 0.1 else { return nil }
+            let corners = [SIMD4(-width, -height, 0, 1), SIMD4(width, -height, 0, 1),
+                           SIMD4(width, height, 0, 1), SIMD4(-width, height, 0, 1)]
+            var points: [CGPoint] = []
+            for corner in corners {
+                let point = surface.transform * corner
+                guard (inverse * point).z < -0.15 else { return nil }
+                let projected = camera.projectPoint(SIMD3(point.x, point.y, point.z),
+                                                    orientation: orientation, viewportSize: size)
+                guard projected.x.isFinite, projected.y.isFinite else { return nil }
+                points.append(projected)
+            }
+            let path = CGMutablePath()
+            path.addLines(between: points)
+            path.closeSubpath()
+            guard path.contains(aim) else { return nil }
+            let depth = -(inverse * surface.transform.columns.3).z
+            return (surface, points, CGFloat(depth))
+        }.min { $0.2 < $1.2 }
+        guard let (surface, points, _) = candidate else {
+            openingHighlight.path = nil
+            openingButton.isHidden = true
+            focusedOpening = nil
+            return
+        }
+        let path = CGMutablePath()
+        path.addLines(between: points)
+        path.closeSubpath()
+        openingHighlight.path = path
+        openingButton.isHidden = false
+        if focusedOpening != surface.identifier {
+            focusedOpening = surface.identifier
+            updateOpeningMenu(for: surface)
+        }
+    }
+
+    private func updateOpeningMenu(for surface: CapturedRoom.Surface) {
+        let selected = openingModels[surface.identifier]?.model
+        openingButton.configuration?.title = selected?.rawValue ?? "Classifica apertura"
+        openingButton.configuration?.image = UIImage(systemName: "door.left.hand.open")
+        openingButton.configuration?.imagePadding = 7
+        func action(_ model: SurveyOpeningModel) -> UIAction {
+            UIAction(title: model.rawValue, state: selected == model ? .on : .off) { [weak self] _ in
+                guard let self, self.active else { return }
+                let current = self.liveOpenings.first { $0.identifier == surface.identifier } ?? surface
+                self.openingModels[surface.identifier] = (current, model)
+                self.openingModelOrder.removeAll { $0 == surface.identifier }
+                self.openingModelOrder.append(surface.identifier)
+                if self.focusedOpening == surface.identifier { self.updateOpeningMenu(for: current) }
+            }
+        }
+        let doors: [SurveyOpeningModel] = [.swing, .doubleSwing, .pocket, .bypassGlass, .french]
+        let windows: [SurveyOpeningModel] = [.window, .doubleWindow, .slidingWindow, .fixed]
+        openingButton.menu = UIMenu(title: "Tipo di apertura", children: [
+            UIMenu(title: "Porta", image: UIImage(systemName: "door.left.hand.open"), children: doors.map(action)),
+            UIMenu(title: "Finestra", image: UIImage(systemName: "rectangle.split.2x1"), children: windows.map(action)),
+            action(.passage)
+        ])
     }
 
     private func controls(text: String, actions: [(String, () -> Void)]) {
@@ -2367,6 +2631,13 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             return
         }
         active = true
+        liveOpenings.removeAll()
+        openingModels.removeAll()
+        openingModelOrder.removeAll()
+        livePlan.room = nil
+        livePlan.cameraPosition = nil
+        livePlan.isHidden = false
+        livePlanMode.isHidden = false
         prompt.text = recordVideos ? "Video e mesh LiDAR in corso. Riprendi gli oggetti da più lati."
             : "Scansione LiDAR in corso. Riprendi gli oggetti da più lati."
         refreshCaptureButton()
@@ -2409,6 +2680,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         guard active, let frame = source.currentFrame,
               frame.timestamp > (firstVideoTimestamp ?? -.infinity) else { return }
         video?.append(frame)
+        if let lidar { updateLiveScanOverlay(frame, in: lidar.bounds.size) }
         if lidar != nil, frame.timestamp - lastProgressUpdate >= 1.5 {
             if case .normal = frame.camera.trackingState { updateMesh(from: frame) }
             else {
@@ -2546,6 +2818,11 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         soffitOverlay.path = nil
         soffitJunction.path = nil
         soffitHatchMask.path = nil
+        openingHighlight.path = nil
+        openingButton.isHidden = true
+        focusedOpening = nil
+        livePlan.isHidden = true
+        livePlanMode.isHidden = true
         videoTimer?.invalidate()
         videoTimer = nil
     }
@@ -2658,6 +2935,7 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
         for line in capture.openings.map(segment) where line.length.isFinite && line.length >= 0.04 {
             if !cuts.contains(where: { SurveyOpeningDetection.sameAperture($0, line) }) { cuts.append(line) }
         }
+        applyOpeningModels(in: capture, walls: walls, floor: floor, typed: &typed, cuts: &cuts)
         var area = closedArea(walls)
         if #available(iOS 17.0, *) {
             let measuredArea = capture.floors.reduce(0.0) { $0 + floorArea($1) }
@@ -2690,6 +2968,51 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
             draft.floorTextures = [0: texture]
         }
         return draft
+    }
+
+    private func applyOpeningModels(in room: CapturedRoom, walls: [SurveyWall], floor: Double?,
+                                    typed: inout [SurveyOpening], cuts: inout [SurveyWall]) {
+        guard !openingModels.isEmpty else { return }
+        let surfaces = room.doors + room.windows + room.openings
+        let choices = openingModelOrder.reversed().compactMap { openingModels[$0] }
+        var classified: [SurveyWall] = []
+        func distance(_ a: CapturedRoom.Surface, _ b: CapturedRoom.Surface) -> Float {
+            simd_distance(a.transform.columns.3, b.transform.columns.3)
+        }
+        for choice in choices {
+            let previous = segment(choice.surface)
+            let current = surfaces.first { $0.identifier == choice.surface.identifier } ??
+                surfaces.filter { candidate in
+                    distance(choice.surface, candidate) < 0.35 &&
+                    SurveyOpeningDetection.sameAperture(previous, segment(candidate))
+                }.min { distance(choice.surface, $0) < distance(choice.surface, $1) }
+            let surface = current ?? choice.surface
+            let line = segment(surface), height = Double(surface.dimensions.y)
+            let bottom = Double(surface.transform.columns.3.y) - height / 2
+            let sill = floor.flatMap { (bottom - $0).isFinite ? max(0, bottom - $0) : nil }
+            let detection = SurveyOpeningDetection(span: line, height: height, floorOffset: sill,
+                                                   category: choice.model.kind.hasSill ? .window : .door)
+            guard var opening = detection.placed(in: walls, tolerance: 0.20),
+                  let cut = opening.symbol(in: walls)?.cut,
+                  !classified.contains(where: { SurveyOpeningDetection.sameAperture($0, cut) }) else { continue }
+            if let existing = typed.first(where: { entry in
+                entry.wallIndex == opening.wallIndex && entry.symbol(in: walls).map {
+                    SurveyOpeningDetection.sameAperture($0.cut, cut)
+                } == true
+            }) {
+                opening.id = existing.id
+            }
+            choice.model.apply(to: &opening, sill: sill)
+            typed.removeAll { entry in
+                entry.wallIndex == opening.wallIndex && entry.symbol(in: walls).map {
+                    SurveyOpeningDetection.sameAperture($0.cut, cut)
+                } == true
+            }
+            typed.append(opening)
+            cuts.removeAll { SurveyOpeningDetection.sameAperture($0, cut) }
+            cuts.append(cut)
+            classified.append(cut)
+        }
     }
 
     @available(iOS 17.0, *)

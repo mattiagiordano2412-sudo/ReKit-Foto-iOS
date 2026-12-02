@@ -2471,6 +2471,37 @@ enum SurveyOpeningKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum SurveyOpeningModel: String, Codable, CaseIterable {
+    case swing = "Porta a battente"
+    case doubleSwing = "Porta a battente a due ante"
+    case pocket = "Porta scorrevole a scomparsa"
+    case bypassGlass = "Porta scorrevole in vetro"
+    case french = "Portafinestra a due ante"
+    case window = "Finestra a battente"
+    case doubleWindow = "Finestra a due ante"
+    case slidingWindow = "Finestra scorrevole"
+    case fixed = "Vetrata fissa"
+    case passage = "Vano libero"
+
+    var kind: SurveyOpeningKind {
+        switch self {
+        case .swing, .doubleSwing: return .door
+        case .pocket, .bypassGlass: return .sliding
+        case .french: return .french
+        case .window, .doubleWindow, .slidingWindow: return .window
+        case .fixed: return .fixed
+        case .passage: return .void
+        }
+    }
+
+    func apply(to opening: inout SurveyOpening, sill: Double?) {
+        opening.model = self
+        opening.kind = kind
+        opening.leaves = [.doubleSwing, .bypassGlass, .french, .doubleWindow, .slidingWindow].contains(self) ? 2 : 1
+        opening.sill = kind.hasSill ? (sill ?? (self == .passage ? 0 : 0.9)) : 0
+    }
+}
+
 struct SurveyOpening: Codable, Identifiable {
     var id = UUID()
     var wallIndex: Int
@@ -2482,6 +2513,7 @@ struct SurveyOpening: Codable, Identifiable {
     var reverseHinge = false
     var reverseSwing = false
     var leaves = 1
+    var model: SurveyOpeningModel?
     var libraryStyle: SurveyOpeningStyle?
     var profile: [SurveyPoint]?
     var style: SurveyOpeningStyle {
