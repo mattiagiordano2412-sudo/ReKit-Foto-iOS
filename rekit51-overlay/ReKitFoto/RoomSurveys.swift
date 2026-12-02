@@ -2400,8 +2400,8 @@ private final class SurveyCameraController: UIViewController, RoomCaptureViewDel
               let orientation = view.window?.windowScene?.interfaceOrientation else { return }
         let camera = frame.camera
         let position = camera.transform.columns.3, direction = -camera.transform.columns.2
-        livePlan.cameraPosition = CGPoint(x: CGFloat(position.x), y: CGFloat(position.z))
         livePlan.cameraDirection = CGVector(dx: CGFloat(direction.x), dy: CGFloat(direction.z))
+        livePlan.cameraPosition = CGPoint(x: CGFloat(position.x), y: CGFloat(position.z))
         let inverse = simd_inverse(camera.transform)
         let aim = CGPoint(x: size.width / 2, y: size.height / 2)
         let candidate = liveOpenings.compactMap { surface -> (CapturedRoom.Surface, [CGPoint], CGFloat)? in

@@ -226,6 +226,13 @@ import Foundation
         precondition(recoveredPresentation.hasVisibleSpan(1) && !recoveredPresentation.hasVisibleSpan(7))
         precondition(recoveredPresentation.entries.filter { $0.kind.isDoor }.map(\.id) == [legacyDoors[0].id])
         precondition(recoveredPresentation.openings.count == 2)
+        var classifiedPlan = reread
+        var classifiedDoors = legacyDoors
+        SurveyOpeningModel.bypassGlass.apply(to: &classifiedDoors[1], sill: nil)
+        classifiedPlan.specifiedOpenings = classifiedDoors
+        let displayedDoor = classifiedPlan.wallPresentation.entries.first { $0.kind.isDoor }
+        precondition(displayedDoor?.id == legacyDoors[0].id && displayedDoor?.model == .bypassGlass)
+        precondition(displayedDoor?.isGlazed == true && displayedDoor?.isSliding == true)
         precondition(abs(reread.walls[7].x1 - 4) < 0.000001 && abs(reread.walls[7].x2 - 4) < 0.000001)
         precondition(abs(reread.walls[4].x2 - legacyWalls[4].x2 - 0.154) < 0.000001)
         for section in partitions {

@@ -410,8 +410,11 @@ struct SurveyWallPresentation {
                     displayed.reverseSwing.toggle()
                 }
             }
-            if let original = rendered.first(where: { $0.original != entry.wallIndex && sameDoor($0.entry, displayed) }) {
-                copies[original.entry.id, default: []].insert(entry.id)
+            if let index = rendered.firstIndex(where: { $0.original != entry.wallIndex && sameDoor($0.entry, displayed) }) {
+                copies[rendered[index].entry.id, default: []].insert(entry.id)
+                if rendered[index].entry.model == nil, let model = displayed.model, model.kind.isDoor {
+                    model.apply(to: &rendered[index].entry, sill: nil)
+                }
             } else {
                 rendered.append((displayed, entry.wallIndex))
             }
@@ -2516,6 +2519,8 @@ struct SurveyOpening: Codable, Identifiable {
     var model: SurveyOpeningModel?
     var libraryStyle: SurveyOpeningStyle?
     var profile: [SurveyPoint]?
+    var isGlazed: Bool { kind.glazed || model == .bypassGlass }
+    var isSliding: Bool { kind == .sliding || model == .slidingWindow }
     var style: SurveyOpeningStyle {
         let options = SurveyOpeningStyle.choices(for: kind)
         if let libraryStyle, options.contains(libraryStyle) { return libraryStyle }

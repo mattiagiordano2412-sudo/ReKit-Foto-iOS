@@ -1737,7 +1737,7 @@ struct SurveyPlanEditor: View {
 
     private func rai(_ room: SurveySpace) -> some View {
         let indices = room.wallStart..<(room.wallStart + room.wallCount)
-        let glazed = typed.filter { $0.kind.glazed && indices.contains($0.wallIndex) }.reduce(0.0) { $0 + $1.width * $1.height }
+        let glazed = typed.filter { $0.isGlazed && indices.contains($0.wallIndex) }.reduce(0.0) { $0 + $1.width * $1.height }
         let target = room.raiTarget ?? 8
         return VStack(alignment: .leading, spacing: 5) {
             if let area = room.areaM2, area > 0 {

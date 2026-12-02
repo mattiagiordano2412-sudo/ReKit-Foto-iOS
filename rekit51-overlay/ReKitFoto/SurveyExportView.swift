@@ -2038,7 +2038,7 @@ struct SurveyElevationView: View {
     private func drawFrame(_ entry: SurveyOpening, in view: Prospetto, context: GraphicsContext) {
         let outline = polygon(wallPoints(entry), view: view)
         let color: Color = selectedID == entry.id ? .blue : .black
-        context.fill(outline, with: .color(entry.kind.glazed ? .cyan.opacity(0.18) : .white))
+        context.fill(outline, with: .color(entry.isGlazed ? .cyan.opacity(0.18) : .white))
         context.stroke(outline, with: .color(color), lineWidth: entry.kind == .void ? 1 : 2)
         guard entry.kind != .void else { return }
         let inner = wallPoints(entry).map {
@@ -2615,7 +2615,7 @@ private struct SurveyModelView: UIViewRepresentable {
                     let header = min(height, sill + item.height)
                     addWall(cut, bottom: 0, top: sill, face: face)
                     addWall(cut, bottom: header, top: height, face: face)
-                    if item.kind.glazed {
+                    if item.isGlazed {
                         addWall(cut, bottom: sill, top: header, face: face, label: "Vetro")
                     }
                 }
@@ -2973,12 +2973,12 @@ private enum SurveyMaterials {
 
     static func opening(_ opening: SurveyOpening, available: Double) -> SCNNode {
         let result = SCNNode()
-        result.name = opening.kind.rawValue
+        result.name = opening.model?.rawValue ?? opening.kind.rawValue
         let w = opening.width, h = min(opening.height, available)
         guard w.isFinite, h.isFinite, w > 0.05, h > 0.05 else { return result }
         guard opening.kind != .void else { return result }
         if opening.profile != nil || opening.kind == .fixed { return shapedOpening(opening, available: available) }
-        let glazed = opening.kind.glazed
+        let glazed = opening.isGlazed
         let lacquered = !glazed && opening.style == .lacquer
         let white = UIColor(red: 0.91, green: 0.91, blue: 0.88, alpha: 1)
         let frame = surface(lacquered ? white : glazed ? UIColor(white: 0.23, alpha: 1) : UIColor(red: 0.22, green: 0.13, blue: 0.08, alpha: 1),
@@ -3007,7 +3007,7 @@ private enum SurveyMaterials {
         let section = min(0.035, cell / 5, freeHeight / 5)
         for index in 0..<opening.leafCount {
             let x = -w / 2 + stile + (Double(index) + 0.5) * cell
-            let z = opening.kind == .sliding && index.isMultiple(of: 2) ? -0.024 : 0
+            let z = opening.isSliding && index.isMultiple(of: 2) ? -0.024 : 0
             let leafWidth = cell - 0.006, leafHeight = freeHeight - 0.008, middle = bottom + freeHeight / 2
             guard leafWidth > 0.02, leafHeight > 0.02 else { continue }
             if glazed {
@@ -3054,7 +3054,7 @@ private enum SurveyMaterials {
             node.eulerAngles.z = Float(atan2(b.z - a.z, b.x - a.x))
             model.addChildNode(node)
         }
-        if opening.kind.glazed {
+        if opening.isGlazed {
             for polygon in SurveyOpeningProfile.panels(opening, ceiling: opening.level + h, inside: true) {
                 let points = polygon.map { SurveyPoint(x: $0.x, z: $0.z - opening.level) }
                 model.addChildNode(profilePanel(points, width: opening.width, depth: 0.009, material: glazing()))
